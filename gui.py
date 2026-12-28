@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -32,6 +33,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import audio_tool
+import player
+from player import Player, PlayerError
 
 # 拖放支援（沒裝也能用按鈕加入檔案）
 try:
@@ -169,12 +172,26 @@ I18N = {
         "norm_peak": "峰值 -1 dBFS（快速）",
         "ed_title": "剪輯 — {}",
         "ed_loading": "載入中…",
-        "ed_hint": "拖曳選取片段 → 試聽 → 加入清單。滾輪縮放，Shift＋滾輪左右移動；也可直接輸入時間。",
+        "ed_hint": "拖曳框選，再拖藍色或清單片段的左右邊界微調；拖框選中間可整段移動。"
+                   "滾輪縮放，Shift＋滾輪左右移動。\n"
+                   "空白鍵 播放/停止　←→ 移動 1 秒　I / O 設為起點 / 終點　"
+                   "Enter 加入清單　Delete 刪除片段　Ctrl+Z 復原",
         "ed_zoom_all": "顯示全部",
-        "ed_select": "選取",
-        "ed_apply": "套用",
-        "ed_play": "▶ 試聽選取",
-        "ed_stop": "■ 停止",
+        "ed_zoom_sel": "放大選取",
+        "ed_seg_n": "片段 {}",
+        "ed_len": "長度 {:.2f} 秒",
+        "ed_set_in": "設為起點",
+        "ed_set_out": "設為終點",
+        "ed_undo": "復原",
+        "ed_pause": "■ 停止",
+        "ed_play_sel": "▶ 試聽選取",
+        "ed_play_result": "▶ 試聽剪完結果",
+        "ed_no_audio_t": "無法播放",
+        "ed_no_audio": "無法開啟音效裝置（{}）。",
+        "ed_pending_t": "還有一段沒加入",
+        "ed_pending": "目前框選的片段還沒加入清單，要一起加入嗎？",
+        "ed_select": "框選",
+        "ed_play": "▶ 播放",
         "ed_add": "＋ 加入清單",
         "ed_list": "清單裡的片段：",
         "ed_mode_remove": "剪掉",
@@ -188,13 +205,11 @@ I18N = {
         "ed_export": "輸出剪輯結果",
         "ed_cancel": "取消",
         "ed_wave_loading": "波形載入中…",
-        "ed_item": "{}.  {} — {}   （{:.1f} 秒）",
+        "ed_item": "{}.  {} — {}   （{:.2f} 秒）",
         "ed_load_fail_t": "讀取失敗",
         "ed_load_fail": "無法讀取音檔:\n{}",
         "ed_no_sel_t": "沒有選取",
         "ed_no_sel": "請先在波形上拖曳選取片段。",
-        "ed_no_ffplay_t": "無法試聽",
-        "ed_no_ffplay": "找不到 ffplay（隨 ffmpeg 安裝）。",
         "ed_bad_time_t": "時間格式錯誤",
         "ed_bad_time": "請用 秒 或 分:秒，例如 90 或 1:30.5",
         "ed_bad_range_t": "範圍錯誤",
@@ -311,13 +326,26 @@ I18N = {
         "norm_peak": "Peak -1 dBFS (fast)",
         "ed_title": "Cut — {}",
         "ed_loading": "Loading…",
-        "ed_hint": "Drag to select → preview → add to list. "
-                   "Wheel zooms, Shift+wheel scrolls; or type times directly.",
+        "ed_hint": "Drag to select, then drag the edges of the selection or of "
+                   "any listed part to adjust. Wheel zooms, Shift+wheel scrolls.\n"
+                   "Space play/stop   ←→ move 1 s   I / O set start / end   "
+                   "Enter add   Delete remove   Ctrl+Z undo",
         "ed_zoom_all": "Show All",
+        "ed_zoom_sel": "Zoom to Part",
+        "ed_seg_n": "Part {}",
+        "ed_len": "{:.2f} s long",
+        "ed_set_in": "Set Start",
+        "ed_set_out": "Set End",
+        "ed_undo": "Undo",
+        "ed_pause": "■ Stop",
+        "ed_play_sel": "▶ Play Part",
+        "ed_play_result": "▶ Play Result",
+        "ed_no_audio_t": "Cannot Play",
+        "ed_no_audio": "Could not open the audio device ({}).",
+        "ed_pending_t": "Selection Not Added",
+        "ed_pending": "The current selection is not in the list yet. Add it too?",
         "ed_select": "Selection",
-        "ed_apply": "Apply",
-        "ed_play": "▶ Preview",
-        "ed_stop": "■ Stop",
+        "ed_play": "▶ Play",
         "ed_add": "＋ Add to List",
         "ed_list": "Parts in the list:",
         "ed_mode_remove": "Remove",
@@ -331,13 +359,11 @@ I18N = {
         "ed_export": "Export Result",
         "ed_cancel": "Cancel",
         "ed_wave_loading": "Loading waveform…",
-        "ed_item": "{}.  {} — {}   ({:.1f} s)",
+        "ed_item": "{}.  {} — {}   ({:.2f} s)",
         "ed_load_fail_t": "Load Failed",
         "ed_load_fail": "Could not read the audio file:\n{}",
         "ed_no_sel_t": "No Selection",
         "ed_no_sel": "Drag on the waveform to select a part first.",
-        "ed_no_ffplay_t": "Cannot Preview",
-        "ed_no_ffplay": "ffplay not found (it comes with ffmpeg).",
         "ed_bad_time_t": "Invalid Time",
         "ed_bad_time": "Use seconds or min:sec, e.g. 90 or 1:30.5",
         "ed_bad_range_t": "Invalid Range",
@@ -485,7 +511,7 @@ def fmt_time(sec: float, digits: int = 1) -> str:
     # 先四捨五入再拆，否則 59.97 會變成 '0:60.0'
     m, s = divmod(round(max(0.0, sec), digits), 60)
     h, m = divmod(int(m), 60)
-    s = f"{s:0{digits + 3}.{digits}f}"
+    s = f"{s:0{digits + 3 if digits else 2}.{digits}f}"
     return f"{h}:{m:02d}:{s}" if h else f"{m}:{s}"
 
 
@@ -1495,21 +1521,30 @@ class App:
 
 class CutEditor(tk.Toplevel):
     """
-    剪輯視窗：在波形上拖曳選取片段 → 試聽 → 加入清單 → 輸出。
+    剪輯視窗：在波形上框選片段 → 試聽、微調 → 加入清單 → 輸出。
 
-    清單裡的片段可以是「剪掉」或「只保留這些」。
+    - 框選（藍）和清單裡的片段（紅＝剪掉，綠＝保留）都能拖左右邊界調整。
+    - self.active 是正在編輯的對象：None = 目前的框選，數字 = 清單第幾個片段。
+      時間欄位、試聽、設為起點 / 終點都作用在它身上。
+
     給了 on_done 時不自己輸出，而是把結果交給它（自動組合用）：
     on_done((模式, "開始-結束,…")) 或 on_done(None)＝這個檔案不剪。
     """
 
-    WAVE_COLOR   = "#9CC3EE"   # 波形
-    SEL_FILL     = "#D9EAFB"   # 目前選取
-    REM_FILL     = "#FDE3E1"   # 已排定移除
+    WAVE_COLOR   = "#7FB0E6"   # 波形
+    SEL_FILL     = "#D9EAFB"   # 目前框選
+    REM_FILL     = "#FDE3E1"   # 清單：剪掉
     REM_EDGE     = "#FF3B30"
-    KEEP_FILL    = "#DDF3E1"   # 已排定保留
+    KEEP_FILL    = "#DDF3E1"   # 清單：保留
     KEEP_EDGE    = "#34C759"
-    PEAKS_PER_SEC = 100
-    MIN_VIEW      = 2.0         # 最多放大到畫面寬 = 2 秒
+    CURSOR_COLOR = "#FF9500"   # 播放位置
+    PEAKS_PER_SEC = 200
+    MIN_VIEW      = 1.0         # 最多放大到畫面寬 = 1 秒
+    MIN_LEN       = 0.05        # 片段最短秒數
+    RULER         = 20          # 上方時間刻度的高度
+    GRAB          = 6           # 離邊界幾個像素內算抓到邊界
+    TICKS = (0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800,
+             3600)
 
     def __init__(self, app, file_path, out_dir, on_done=None, on_cancel=None,
                  done_text=None):
@@ -1521,8 +1556,8 @@ class CutEditor(tk.Toplevel):
         self.on_cancel = on_cancel
         self.done_text = done_text or T("ed_export")
         self.title(T("ed_title", self.path.name))
-        self.geometry("800x560")
-        self.minsize(680, 500)
+        self.geometry("960x680")
+        self.minsize(860, 600)
         self.configure(bg=BG)
         self.transient(app.root)
 
@@ -1530,10 +1565,23 @@ class CutEditor(tk.Toplevel):
         self.peaks = None            # 每 1/PEAKS_PER_SEC 秒一個峰值，0~1
         self.view = (0.0, 0.0)       # 目前顯示的時間範圍（秒）
         self.load_error = None
-        self.sel = None              # 目前選取 (start_s, end_s)
+        self.sel = None              # 目前框選 (start_s, end_s)
         self.segs = []               # 清單裡的片段 [(start_s, end_s)]
-        self.play_proc = None
-        self._anchor = None
+        self.active = None
+        self.cursor = 0.0            # 播放位置（秒）
+        self.mark_in = None          # 先按了「設為起點」、還沒有終點
+        self._undo = []
+        self._drag = None
+        self._shown = ("", "")       # 時間欄位上次由程式填入的內容
+        self._scroll_job = None
+        self._play_from = 0.0
+
+        # 試聽用的已解碼音訊放在暫存資料夾，關視窗時刪除
+        self._tmp = tempfile.mkdtemp(prefix="audio_tool_")
+        self._pcm = os.path.join(self._tmp, "audio.pcm")
+        self._load_proc = None
+        self._closed = False
+        self.player = Player(self._pcm)
 
         self._build()
         self.protocol("WM_DELETE_WINDOW", self._close)
@@ -1544,70 +1592,94 @@ class CutEditor(tk.Toplevel):
     def _build(self):
         head = ttk.Frame(self)
         head.pack(fill="x", padx=16, pady=(12, 6))
-        ttk.Label(head, text=self.path.name, style="Title.TLabel").pack(side="left")
         self.dur_lbl = ttk.Label(head, text=T("ed_loading"), style="Bg.TLabel",
                                  foreground=SUBTEXT)
         self.dur_lbl.pack(side="right")
+        ttk.Label(head, text=self.path.name, style="Title.TLabel").pack(side="left")
 
-        # 波形卡片
-        wave_outer = tk.Frame(self, bg=CARD, highlightbackground=BORDER,
-                              highlightthickness=1, bd=0)
-        wave_outer.pack(fill="x", padx=16, pady=(0, 8))
-        self.canvas = tk.Canvas(wave_outer, height=150, bg=CARD, bd=0,
-                                highlightthickness=0, cursor="crosshair")
-        self.canvas.pack(fill="x", padx=8, pady=(8, 2))
+        def card(**pack):
+            outer = tk.Frame(self, bg=CARD, highlightbackground=BORDER,
+                             highlightthickness=1, bd=0)
+            outer.pack(padx=16, pady=(0, 8), **pack)
+            return outer
+
+        def button(parent, key, command, style="Ghost.TButton", **pack):
+            # takefocus=0：不搶鍵盤焦點，空白鍵才不會變成「再按一次這個鈕」
+            b = ttk.Button(parent, text=T(key), style=style, command=command,
+                           takefocus=0)
+            b.pack(**(pack or {"side": "left", "padx": (0, 6)}))
+            return b
+
+        # --- 波形 ---
+        wave_outer = card(fill="x")
+        self.canvas = tk.Canvas(wave_outer, height=200, bg=CARD, bd=0,
+                                highlightthickness=0, cursor="crosshair",
+                                takefocus=1)
+        self.canvas.pack(fill="x", padx=8, pady=(6, 2))
         self.hbar = ttk.Scrollbar(wave_outer, orient="horizontal",
                                   command=self._on_scrollbar)
-        self.hbar.pack(fill="x", padx=8, pady=(0, 8))
+        self.hbar.pack(fill="x", padx=8, pady=(0, 4))
         self.hbar.set(0, 1)
-        self.canvas.bind("<Button-1>", self._on_press)
-        self.canvas.bind("<B1-Motion>", self._on_drag)
-        self.canvas.bind("<MouseWheel>", self._on_wheel)
-        self.canvas.bind("<Shift-MouseWheel>", self._on_shift_wheel)
-        self.canvas.bind("<Configure>", lambda e: self._render())
+        for seq, fn in (("<Button-1>", self._on_press),
+                        ("<B1-Motion>", self._on_drag),
+                        ("<ButtonRelease-1>", self._on_release),
+                        ("<Motion>", self._on_motion),
+                        ("<Leave>", lambda e: self.canvas.delete("hover")),
+                        ("<MouseWheel>", self._on_wheel),
+                        ("<Shift-MouseWheel>", self._on_shift_wheel),
+                        ("<Configure>", lambda e: self._render())):
+            self.canvas.bind(seq, fn)
 
-        hint_row = ttk.Frame(self)
-        hint_row.pack(fill="x", padx=16, pady=(0, 6))
-        ttk.Label(hint_row, text=T("ed_hint"), style="Bg.TLabel",
-                  foreground=SUBTEXT, font=FONT_SM).pack(side="left")
-        ttk.Button(hint_row, text=T("ed_zoom_all"), style="Ghost.TButton",
-                   command=lambda: self._set_view(0, self.duration)).pack(
-            side="right")
+        tools = ttk.Frame(wave_outer, style="Card.TFrame")
+        tools.pack(fill="x", padx=12, pady=(2, 10))
+        self.play_btn = button(tools, "ed_play", self._toggle_play)
+        button(tools, "ed_play_sel", self._preview)
+        button(tools, "ed_play_result", self._preview_result)
+        self.cursor_lbl = ttk.Label(tools, text="0:00.00", style="Card.TLabel")
+        self.cursor_lbl.pack(side="left", padx=(8, 0))
+        button(tools, "ed_zoom_all",
+               lambda: self._set_view(0, self.duration), side="right")
+        button(tools, "ed_zoom_sel", self._zoom_active, side="right",
+               padx=(0, 6))
 
-        # 選取控制列
-        selrow_outer = tk.Frame(self, bg=CARD, highlightbackground=BORDER,
-                                highlightthickness=1, bd=0)
-        selrow_outer.pack(fill="x", padx=16, pady=(0, 8))
-        selrow = ttk.Frame(selrow_outer, style="Card.TFrame")
+        # --- 精確時間 ---
+        selrow = ttk.Frame(card(fill="x"), style="Card.TFrame")
         selrow.pack(fill="x", padx=12, pady=10)
-
-        ttk.Label(selrow, text=T("ed_select"), style="Sub.TLabel").pack(side="left")
+        self.target_lbl = ttk.Label(selrow, text=T("ed_select"),
+                                    style="CardBold.TLabel", width=8)
+        self.target_lbl.pack(side="left")
         self.start_var = tk.StringVar()
         self.end_var = tk.StringVar()
-        ttk.Entry(selrow, textvariable=self.start_var, width=10).pack(
-            side="left", padx=(8, 2))
-        ttk.Label(selrow, text="—", style="Card.TLabel").pack(side="left")
-        ttk.Entry(selrow, textvariable=self.end_var, width=10).pack(
-            side="left", padx=(2, 8))
-        ttk.Button(selrow, text=T("ed_apply"), style="Ghost.TButton",
-                   command=self._apply_entries).pack(side="left", padx=(0, 12))
+        for i, var in enumerate((self.start_var, self.end_var)):
+            if i:
+                ttk.Label(selrow, text="—", style="Card.TLabel").pack(side="left")
+            box = ttk.Spinbox(selrow, textvariable=var, width=11)
+            box.pack(side="left", padx=4)
+            box.bind("<Return>", lambda e: self._commit_entries())
+            box.bind("<FocusOut>", lambda e: self._commit_entries(quiet=True))
+            box.bind("<<Increment>>", lambda e, i=i: self._nudge(i, 0.1))
+            box.bind("<<Decrement>>", lambda e, i=i: self._nudge(i, -0.1))
+        self.len_lbl = ttk.Label(selrow, text="", style="Sub.TLabel", width=14)
+        self.len_lbl.pack(side="left", padx=(4, 8))
+        button(selrow, "ed_set_in", self._set_in)
+        button(selrow, "ed_set_out", self._set_out)
+        button(selrow, "ed_add", self._add_seg, "Accent.TButton", side="right")
 
-        self.play_btn = ttk.Button(selrow, text=T("ed_play"), style="Ghost.TButton",
-                                   command=self._preview)
-        self.play_btn.pack(side="left", padx=(0, 6))
-        ttk.Button(selrow, text=T("ed_stop"), style="Ghost.TButton",
-                   command=self._stop_preview).pack(side="left", padx=(0, 12))
+        ttk.Label(self, text=T("ed_hint"), style="Bg.TLabel",
+                  foreground=SUBTEXT, font=FONT_SM, justify="left").pack(
+            anchor="w", padx=18, pady=(0, 8))
 
-        ttk.Button(selrow, text=T("ed_add"), style="Accent.TButton",
-                   command=self._add_seg).pack(side="right")
+        # --- 底部按鈕先排，視窗縮小時才不會被清單擠掉 ---
+        bottom = ttk.Frame(self)
+        bottom.pack(side="bottom", fill="x", padx=16, pady=(0, 14))
+        ttk.Button(bottom, text=self.done_text, style="Accent.TButton",
+                   command=self._export, takefocus=0).pack(side="right")
+        button(bottom, "ed_cancel", self._close, side="right", padx=(0, 8))
 
-        # 移除清單卡片
-        list_outer = tk.Frame(self, bg=CARD, highlightbackground=BORDER,
-                              highlightthickness=1, bd=0)
-        list_outer.pack(fill="both", expand=True, padx=16, pady=(0, 8))
-        list_inner = ttk.Frame(list_outer, style="Card.TFrame")
+        # --- 片段清單 ---
+        list_inner = ttk.Frame(card(fill="both", expand=True),
+                               style="Card.TFrame")
         list_inner.pack(fill="both", expand=True, padx=12, pady=10)
-
         mode_row = ttk.Frame(list_inner, style="Card.TFrame")
         mode_row.pack(fill="x")
         ttk.Label(mode_row, text=T("ed_list"),
@@ -1615,60 +1687,78 @@ class CutEditor(tk.Toplevel):
         self.mode_var = tk.StringVar(value=self.app.cut_mode)
         for mode in ("remove", "keep"):
             ttk.Radiobutton(mode_row, text=T("ed_mode_" + mode), value=mode,
-                            variable=self.mode_var,
+                            variable=self.mode_var, takefocus=0,
                             command=self._refresh_segs).pack(
                 side="left", padx=(0, 14))
+        lb = ttk.Frame(list_inner, style="Card.TFrame")
+        lb.pack(side="bottom", fill="x", pady=(6, 0))
+        button(lb, "ed_del_item", self._del_seg)
+        button(lb, "ed_clear", self._clear_segs)
+        button(lb, "ed_undo", self._undo_last)
+        self.result_lbl = ttk.Label(lb, text="", style="Sub.TLabel")
+        self.result_lbl.pack(side="right")
         body = ttk.Frame(list_inner, style="Card.TFrame")
         body.pack(fill="both", expand=True, pady=(6, 0))
         self.rem_list = tk.Listbox(
             body, height=4, activestyle="none", bg="#FAFAFC", fg=TEXT,
-            font=FONT, bd=0, highlightthickness=1,
+            font=FONT, bd=0, highlightthickness=1, exportselection=False,
             highlightbackground=BORDER, selectbackground=ACCENT,
             selectforeground="#FFFFFF")
         self.rem_list.pack(side="left", fill="both", expand=True)
         rsb = ttk.Scrollbar(body, command=self.rem_list.yview)
         rsb.pack(side="left", fill="y")
         self.rem_list.config(yscrollcommand=rsb.set)
+        self.rem_list.bind("<<ListboxSelect>>", self._on_list_pick)
+        self.rem_list.bind("<Double-Button-1>", lambda e: self._zoom_active())
 
-        lb = ttk.Frame(list_inner, style="Card.TFrame")
-        lb.pack(fill="x", pady=(6, 0))
-        ttk.Button(lb, text=T("ed_del_item"), style="Ghost.TButton",
-                   command=self._del_seg).pack(side="left", padx=(0, 6))
-        ttk.Button(lb, text=T("ed_clear"), style="Ghost.TButton",
-                   command=self._clear_segs).pack(side="left")
-        self.result_lbl = ttk.Label(lb, text="", style="Sub.TLabel")
-        self.result_lbl.pack(side="right")
+        # --- 快速鍵（在時間欄位打字時不攔截）---
+        for seq, fn in (("<space>", self._toggle_play),
+                        ("<Return>", self._add_seg),
+                        ("<Delete>", self._del_seg),
+                        ("<Escape>", self._deselect),
+                        ("<Control-z>", self._undo_last),
+                        ("i", self._set_in), ("o", self._set_out),
+                        ("I", self._set_in), ("O", self._set_out),
+                        ("<Left>", lambda: self._seek(self.cursor - 1)),
+                        ("<Right>", lambda: self._seek(self.cursor + 1))):
+            self.bind(seq, lambda e, fn=fn: self._on_key(e, fn))
 
-        # 底部：輸出
-        bottom = ttk.Frame(self)
-        bottom.pack(fill="x", padx=16, pady=(0, 14))
-        ttk.Button(bottom, text=self.done_text, style="Accent.TButton",
-                   command=self._export).pack(side="right")
-        ttk.Button(bottom, text=T("ed_cancel"), style="Ghost.TButton",
-                   command=self._close).pack(side="right", padx=(0, 8))
+    def _on_key(self, event, fn):
+        if event.widget.winfo_class() == "TSpinbox":
+            return None
+        fn()
+        return "break"
 
-    # ------------------------------------------------------- 波形載入
+    # ------------------------------------------------------- 載入
     def _load_waveform(self):
-        """用 ffmpeg 解成 8kHz 單聲道（畫波形夠用），再算每 10ms 的峰值。"""
+        """
+        用 ffmpeg 解碼一次、同時輸出兩份：完整音質的 PCM 給試聽用，
+        8kHz 單聲道算波形峰值。兩份都從第一個取樣點算起，和實際剪輯
+        （同樣是整檔解碼）的時間軸一致。
+        """
         try:
             rate = 8000
-            r = subprocess.run(
-                ["ffmpeg", "-v", "error", "-i", str(self.path), "-vn",
-                 "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"],
-                stdin=subprocess.DEVNULL, capture_output=True,
-                creationflags=_NO_WINDOW)
+            self._load_proc = subprocess.Popen(
+                ["ffmpeg", "-v", "error", "-i", str(self.path),
+                 "-vn", "-ac", str(player.CHANNELS), "-ar", str(player.RATE),
+                 "-f", "s16le", self._pcm,
+                 "-vn", "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
+            out, err = self._load_proc.communicate()
+            if self._closed:
+                return
             samples = array.array("h")
-            samples.frombytes(r.stdout[:len(r.stdout) // 2 * 2])
+            samples.frombytes(out[:len(out) // 2 * 2])
             if not samples:
                 raise RuntimeError(
-                    r.stderr.decode("utf-8", "replace").strip()[-500:]
-                    or "no audio")
+                    err.decode("utf-8", "replace").strip()[-500:] or "no audio")
             step = rate // self.PEAKS_PER_SEC
             peaks = []
             for i in range(0, len(samples), step):
                 chunk = samples[i:i + step]
                 peaks.append(max(max(chunk), -min(chunk)) / 32768)
-            self.duration = len(samples) / rate
+            self.duration = os.path.getsize(self._pcm) / player.FRAME / player.RATE
             self.view = (0.0, self.duration)
             self.peaks = peaks
         except Exception as e:
@@ -1683,10 +1773,11 @@ class CutEditor(tk.Toplevel):
         if self.peaks is None:
             self.after(100, self._poll_loaded)
             return
-        self.dur_lbl.config(text=T("ed_total", fmt_time(self.duration)))
+        self.dur_lbl.config(text=T("ed_total", fmt_time(self.duration, 2)))
+        self.canvas.focus_set()
         self._render()
 
-    # ------------------------------------------------------- 繪圖
+    # ------------------------------------------------------- 座標與顯示範圍
     def _x2t(self, x):
         w = max(1, self.canvas.winfo_width())
         a, b = self.view
@@ -1697,6 +1788,10 @@ class CutEditor(tk.Toplevel):
         a, b = self.view
         return (t - a) / max(0.001, b - a) * w
 
+    def _snap(self, t):
+        """固定取到 0.01 秒，畫面上看到的數字就是實際剪的位置。"""
+        return min(max(0.0, round(t, 2)), self.duration)
+
     def _set_view(self, a, b):
         """設定顯示範圍，超出頭尾時整段平移回來。"""
         if self.peaks is None:
@@ -1705,6 +1800,21 @@ class CutEditor(tk.Toplevel):
         a = min(max(0.0, a), self.duration - span)
         self.view = (a, a + span)
         self._render()
+
+    def _show_time(self, a, b=None):
+        """a~b 完全不在畫面內時，把畫面移過去。"""
+        b = a if b is None else b
+        va, vb = self.view
+        if b < va or a > vb:
+            half = (vb - va) / 2
+            mid = (a + b) / 2
+            self._set_view(mid - half, mid + half)
+
+    def _zoom_active(self):
+        rng = self._range()
+        if rng:
+            pad = max(0.3, (rng[1] - rng[0]) * 0.15)
+            self._set_view(rng[0] - pad, rng[1] + pad)
 
     def _on_wheel(self, event):
         # 以游標所在的時間點為中心縮放
@@ -1731,7 +1841,9 @@ class CutEditor(tk.Toplevel):
             a += int(value) * span * (0.9 if unit == "pages" else 0.1)
         self._set_view(a, a + span)
 
+    # ------------------------------------------------------- 繪圖
     def _render(self):
+        """整張重畫（顯示範圍或視窗大小改變時）。"""
         c = self.canvas
         c.delete("all")
         w = c.winfo_width()
@@ -1745,18 +1857,22 @@ class CutEditor(tk.Toplevel):
         total = max(0.001, self.duration)
         self.hbar.set(a / total, b / total)
 
-        # 清單裡的片段：剪掉＝淡紅，保留＝淡綠
-        keep = self.mode_var.get() == "keep"
-        fill, edge = ((self.KEEP_FILL, self.KEEP_EDGE) if keep
-                      else (self.REM_FILL, self.REM_EDGE))
-        for s, e in self.segs:
-            if e > a and s < b:
-                c.create_rectangle(self._t2x(s), 0, self._t2x(e), h,
-                                   fill=fill, outline=edge,
-                                   dash=(2, 2))
+        # 時間刻度：挑一個間隔，讓標籤之間至少有 80 像素
+        step = next((s for s in self.TICKS if s / (b - a) * w >= 80),
+                    self.TICKS[-1])
+        k = int(a / step)
+        while k * step <= b:
+            x = self._t2x(k * step)
+            if x >= 0:
+                c.create_line(x, self.RULER - 5, x, h, fill="#EFEFF2")
+                c.create_text(x + 3, 1, anchor="nw", fill=SUBTEXT, font=FONT_SM,
+                              text=fmt_time(k * step, 1 if step < 1 else 0))
+            k += 1
+        c.create_line(0, self.RULER, w, self.RULER, fill=BORDER)
 
         # 波形：整條畫成一個多邊形，比每個像素一條線快很多
-        mid = h / 2
+        mid = (h + self.RULER) / 2
+        amp = (h - self.RULER) / 2 - 4
         n = len(self.peaks)
         first = a * self.PEAKS_PER_SEC
         per_px = (b - a) * self.PEAKS_PER_SEC / w
@@ -1764,131 +1880,494 @@ class CutEditor(tk.Toplevel):
         for x in range(w):
             i = min(n - 1, int(first + x * per_px))
             j = max(i + 1, int(first + (x + 1) * per_px))
-            y = max(1.0, max(self.peaks[i:j]) * (h / 2 - 6))
+            y = max(1.0, max(self.peaks[i:j]) * amp)
             top += (x, mid - y)
             bottom += (mid + y, x)      # 反轉後變成由右到左的 (x, y)
         c.create_polygon(top + bottom[::-1], fill=self.WAVE_COLOR, outline="",
                          tags="wave")
-        c.create_line(0, mid, w, mid, fill=BORDER)
+        self._draw_boxes()
 
-        # 時間標記
-        c.create_text(4, h - 8, text=fmt_time(a), anchor="w",
-                      fill=SUBTEXT, font=FONT_SM)
-        c.create_text(w - 4, h - 8, text=fmt_time(b), anchor="e",
-                      fill=SUBTEXT, font=FONT_SM)
-        self._draw_selection()
-
-    def _draw_selection(self):
-        """只重畫目前選取（淡藍）；拖曳時不必整張波形重來。"""
+    def _draw_boxes(self):
+        """只重畫框選、清單片段與播放位置；拖曳時不必整張波形重來。"""
         c = self.canvas
-        c.delete("sel")
-        if self.sel and self.peaks is not None:
-            s, e = self.sel
-            c.create_rectangle(self._t2x(s), 0, self._t2x(e),
-                               c.winfo_height(), fill=self.SEL_FILL,
-                               outline=ACCENT, tags="sel")
-            c.tag_lower("sel", "wave")
+        c.delete("box")
+        if not c.find_withtag("wave"):
+            return      # 還沒載入，或視窗還沒排好版；之後 _render 會再畫
+        h = c.winfo_height()
+        va, vb = self.view
+        keep = self.mode_var.get() == "keep"
+        fill, edge = ((self.KEEP_FILL, self.KEEP_EDGE) if keep
+                      else (self.REM_FILL, self.REM_EDGE))
+        boxes = [(rng, fill, edge, i == self.active)
+                 for i, rng in enumerate(self.segs)]
+        if self.sel:
+            boxes.append((self.sel, self.SEL_FILL, ACCENT, True))
+        for (s, e), f, line, grips in boxes:
+            if e < va or s > vb:
+                continue
+            x1, x2 = self._t2x(s), self._t2x(e)
+            c.create_rectangle(x1, self.RULER, x2, h, fill=f, outline="",
+                               tags=("box", "fill"))
+            for x in (x1, x2):
+                c.create_line(x, self.RULER, x, h, fill=line, tags="box",
+                              width=2 if grips else 1)
+                if grips:       # 正在編輯的片段：畫出可以抓的把手
+                    m = (h + self.RULER) / 2
+                    c.create_rectangle(x - 4, m - 14, x + 4, m + 14, fill=line,
+                                       outline="#FFFFFF", tags="box")
+        if c.find_withtag("fill"):
+            c.tag_lower("fill", "wave")
+        self._draw_cursor()
 
-    # ------------------------------------------------------- 滑鼠選取
+    def _draw_cursor(self):
+        c = self.canvas
+        c.delete("cursor")
+        x = self._t2x(self.cursor)
+        if -1 <= x <= c.winfo_width() + 1:
+            c.create_line(x, 0, x, c.winfo_height(), fill=self.CURSOR_COLOR,
+                          width=2, tags="cursor")
+        self.cursor_lbl.config(text=fmt_time(self.cursor, 2))
+
+    def _draw_hover(self, x):
+        """滑鼠所在位置的時間。"""
+        c = self.canvas
+        c.delete("hover")
+        w = c.winfo_width()
+        x = min(max(0, x), w)
+        c.create_line(x, self.RULER, x, c.winfo_height(), fill=SUBTEXT,
+                      dash=(2, 3), tags="hover")
+        left = x > w - 80
+        text = c.create_text(x - 6 if left else x + 6, self.RULER + 4,
+                             anchor="ne" if left else "nw", fill="#FFFFFF",
+                             font=FONT_SM, tags="hover",
+                             text=fmt_time(self._snap(self._x2t(x)), 2))
+        x1, y1, x2, y2 = c.bbox(text)
+        c.create_rectangle(x1 - 3, y1 - 1, x2 + 3, y2 + 1, fill=TEXT,
+                           outline="", tags="hover")
+        c.tag_raise(text)
+
+    # ------------------------------------------------------- 編輯對象
+    def _range(self):
+        """正在編輯的 (開始, 結束)，沒有就是 None。"""
+        return self.sel if self.active is None else self.segs[self.active]
+
+    def _set_range(self, a, b):
+        """把正在編輯的對象改成 a~b（還沒排序，拖曳放開時才排）。"""
+        rng = (self._snap(min(a, b)), self._snap(max(a, b)))
+        if rng[1] - rng[0] < self.MIN_LEN:
+            return
+        self.mark_in = None
+        if self.active is None:
+            self.sel = rng
+        else:
+            self.segs[self.active] = rng
+            self._fill_list()
+        self._show_range()
+        self._draw_boxes()
+
+    def _activate(self, index):
+        self.active = index
+        self.sel = None
+        self.mark_in = None
+        self._fill_list()
+        self._show_range()
+        self._draw_boxes()
+
+    def _deselect(self):
+        self._activate(None)
+
+    def _show_range(self):
+        """把正在編輯的範圍填進時間欄位。"""
+        rng = self._range()
+        self._shown = (tuple(fmt_time(t, 2) for t in rng) if rng else
+                       (fmt_time(self.mark_in, 2)
+                        if self.mark_in is not None else "", ""))
+        self.start_var.set(self._shown[0])
+        self.end_var.set(self._shown[1])
+        self.len_lbl.config(text=T("ed_len", rng[1] - rng[0]) if rng else "")
+        self.target_lbl.config(text=T("ed_select") if self.active is None
+                               else T("ed_seg_n", self.active + 1))
+
+    def _sort_segs(self):
+        """依時間排序，並讓 active 繼續指著同一個片段。"""
+        current = None if self.active is None else self.segs[self.active]
+        self.segs.sort()
+        if current is not None:
+            self.active = self.segs.index(current)
+        self._refresh_segs()
+
+    def _remember(self):
+        """改動清單之前呼叫，讓「復原」可以回到這個狀態。"""
+        self._undo.append(list(self.segs))
+        del self._undo[:-50]
+
+    def _undo_last(self):
+        if self._undo:
+            self.segs = self._undo.pop()
+            self.active = None
+            self._show_range()
+            self._refresh_segs()
+
+    # ------------------------------------------------------- 滑鼠
+    def _hit(self, x):
+        """
+        滑鼠位置碰到什麼：("edge", 對象, 0 左 / 1 右)、("body", 對象) 或 None。
+        對象是 None（框選）或清單索引；正在編輯的優先。
+        """
+        items = [(None, self.sel)] if self.sel else []
+        items += sorted(enumerate(self.segs), key=lambda p: p[0] != self.active)
+        best = None
+        for rank, (who, rng) in enumerate(items):
+            for side in (0, 1):
+                d = x - self._t2x(rng[side])
+                if abs(d) <= self.GRAB:
+                    # 片段很窄、兩邊界疊在一起時，往外側偏的那邊優先
+                    key = (rank > 0, abs(d), d < 0 if side else d > 0)
+                    if best is None or key < best[0]:
+                        best = (key, ("edge", who, side))
+        if best:
+            return best[1]
+        for who, rng in items:
+            if self._t2x(rng[0]) < x < self._t2x(rng[1]):
+                return "body", who
+        return None
+
+    def _on_motion(self, event):
+        if self.peaks is None:
+            return
+        hit = self._hit(event.x)
+        if hit and hit[0] == "edge":
+            shape = "sb_h_double_arrow"
+        elif hit and hit[1] is None:
+            shape = "fleur"
+        else:
+            shape = "crosshair"
+        self.canvas.config(cursor=shape)
+        self._draw_hover(event.x)
+
     def _on_press(self, event):
         if self.peaks is None:
             return
-        self._anchor = self._x2t(event.x)
-        self.sel = None
-        self._draw_selection()
+        self._commit_entries(quiet=True)    # 剛在時間欄位打的字先算數
+        self.canvas.focus_set()
+        t = self._x2t(event.x)
+        hit = self._hit(event.x)
+        d = self._drag = {"x0": event.x, "x": event.x, "t0": t, "hit": hit,
+                          "moved": False, "mode": "new", "anchor": t}
+        if hit and hit[0] == "edge":
+            who, side = hit[1:]
+            if who is not None and who != self.active:
+                self._activate(who)
+            # 拖邊界＝固定另一端重新拉；offset 讓邊界不會一按就跳到游標上
+            d.update(mode="edge", anchor=self._range()[1 - side],
+                     offset=self._range()[side] - t)
+        elif hit and hit[1] is None:
+            d.update(mode="move", start=self.sel)
 
     def _on_drag(self, event):
-        if self.peaks is None or self._anchor is None:
+        d = self._drag
+        if self.peaks is None or d is None:
             return
-        t = self._x2t(event.x)
-        a, b = sorted((self._anchor, t))
-        if b - a >= 0.05:
-            self.sel = (a, b)
-            self.start_var.set(fmt_time(a, 2))
-            self.end_var.set(fmt_time(b, 2))
-            self._draw_selection()
+        d["x"] = event.x
+        if not d["moved"]:
+            if abs(event.x - d["x0"]) < 3:
+                return
+            d["moved"] = True
+            if d["mode"] == "new":
+                if self.active is not None or self.sel:
+                    self._activate(None)
+            elif self.active is not None:
+                self._remember()
+        self._apply_drag()
+        w = self.canvas.winfo_width()
+        if not 0 <= event.x <= w and self._scroll_job is None:
+            self._edge_scroll()
 
-    def _apply_entries(self):
-        try:
-            a = parse_time(self.start_var.get())
-            b = parse_time(self.end_var.get())
-        except ValueError:
-            messagebox.showwarning(T("ed_bad_time_t"), T("ed_bad_time"),
-                                   parent=self)
-            return
-        a = min(max(0.0, a), self.duration)
-        b = min(max(0.0, b), self.duration)
-        if b <= a:
-            messagebox.showwarning(T("ed_bad_range_t"), T("ed_bad_range"),
-                                   parent=self)
-            return
-        self.sel = (a, b)
-        va, vb = self.view
-        if b < va or a > vb:        # 選取不在畫面內：把它移到中間
-            half = (vb - va) / 2
-            self._set_view((a + b) / 2 - half, (a + b) / 2 + half)
+    def _apply_drag(self):
+        d = self._drag
+        # 滑鼠超出波形時以畫面邊緣為準（畫面會自動捲動，見 _edge_scroll）
+        t = self._x2t(min(max(0, d["x"]), self.canvas.winfo_width()))
+        if d["mode"] == "new":
+            self._set_range(d["anchor"], t)
+        elif d["mode"] == "edge":
+            self._set_range(d["anchor"], t + d["offset"])
         else:
-            self._draw_selection()
+            a, b = d["start"]
+            shift = min(max(t - d["t0"], -a), self.duration - b)
+            self._set_range(a + shift, b + shift)
+        self._draw_hover(d["x"])
 
-    # ------------------------------------------------------- 試聽
+    def _edge_scroll(self):
+        """拖到波形外面時畫面自動捲動，放大後也能框很長的範圍。"""
+        self._scroll_job = None
+        d = self._drag
+        if d is None:
+            return
+        w = self.canvas.winfo_width()
+        over = d["x"] if d["x"] < 0 else max(0, d["x"] - w)
+        if over == 0:
+            return
+        a, b = self.view
+        shift = (b - a) * min(max(over / 1000, -0.08), 0.08)
+        self._set_view(a + shift, b + shift)
+        self._apply_drag()
+        self._scroll_job = self.after(40, self._edge_scroll)
+
+    def _on_release(self, event):
+        d, self._drag = self._drag, None
+        if d is None:
+            return
+        if d["moved"]:
+            if self.active is not None:
+                self._sort_segs()
+            rng = self._range()
+            if rng and not self.player.playing:
+                self._seek(rng[0], scroll=False)
+            return
+        # 沒有拖動 = 單純點一下：移動播放位置；點到清單片段就改成編輯它
+        hit = d["hit"]
+        if hit is None:
+            if self.active is not None or self.sel:
+                self._deselect()
+        elif hit[1] is not None:
+            self._activate(hit[1])
+        self._seek(self._snap(d["t0"]))
+
+    # ------------------------------------------------------- 精確時間
+    def _commit_entries(self, quiet=False) -> bool:
+        """
+        套用手動輸入的時間；quiet = 離開欄位時自動套用，還沒打完就先不管。
+        回傳欄位內容是否已經（或本來就）套用。
+        """
+        texts = (self.start_var.get().strip(), self.end_var.get().strip())
+        if self.peaks is None or texts == self._shown or not any(texts):
+            return True
+        try:
+            a, b = (self._snap(parse_time(s)) for s in texts)
+        except ValueError:
+            if not quiet:
+                messagebox.showwarning(T("ed_bad_time_t"), T("ed_bad_time"),
+                                       parent=self)
+            return False
+        if b - a < self.MIN_LEN:
+            if not quiet:
+                messagebox.showwarning(T("ed_bad_range_t"), T("ed_bad_range"),
+                                       parent=self)
+            return False
+        if self.active is not None:
+            self._remember()
+        self._set_range(a, b)
+        if self.active is not None:
+            self._sort_segs()
+        self._show_time(a, b)
+        if not self.player.playing:
+            self._seek(a, scroll=False)
+        return True
+
+    def _nudge(self, side, delta):
+        """時間欄位的上下箭頭：每次微調 0.1 秒。"""
+        if self._commit_entries(quiet=True) and self._range():
+            rng = list(self._range())
+            rng[side] += delta
+            if rng[1] - rng[0] >= self.MIN_LEN:
+                if self.active is not None:
+                    self._remember()
+                self._set_range(*rng)
+                if self.active is not None:
+                    self._sort_segs()
+        return "break"
+
+    def _set_in(self):
+        """把播放位置設為起點。"""
+        if self.peaks is None:
+            return
+        t, rng = self._snap(self.cursor), self._range()
+        if rng and rng[1] - t >= self.MIN_LEN:
+            self._change_active(t, rng[1])
+        else:
+            self._activate(None)
+            self.mark_in = t
+            self._show_range()
+
+    def _set_out(self):
+        """把播放位置設為終點；還沒有起點就從頭算。"""
+        if self.peaks is None:
+            return
+        t, rng = self._snap(self.cursor), self._range()
+        a = rng[0] if rng else self.mark_in or 0.0
+        if t - a >= self.MIN_LEN:
+            self._change_active(a, t)
+
+    def _change_active(self, a, b):
+        if self.active is not None:
+            self._remember()
+        self._set_range(a, b)
+        if self.active is not None:
+            self._sort_segs()
+
+    # ------------------------------------------------------- 播放
+    def _seek(self, t, scroll=True):
+        if self.peaks is None:
+            return
+        self.cursor = min(max(0.0, t), self.duration)
+        if self.player.playing:
+            self._play([(self.cursor, self.duration)])
+        if scroll:
+            self._show_time(self.cursor)
+        self._draw_cursor()
+
+    def _play(self, ranges):
+        ranges = [(a, b) for a, b in ranges if b - a > 0.001]
+        if self.peaks is None or not ranges:
+            return
+        try:
+            self.player.play(ranges)
+        except PlayerError as e:
+            messagebox.showwarning(T("ed_no_audio_t"), T("ed_no_audio", e),
+                                   parent=self)
+            return
+        self._play_from = ranges[0][0]
+        self.play_btn.config(text=T("ed_pause"))
+        self._tick(self.player._thread)
+
+    def _tick(self, thread):
+        """播放中持續更新位置；thread 用來認出已經被新的播放取代的舊迴圈。"""
+        if self._closed or thread is not self.player._thread or thread is None:
+            return
+        if not thread.is_alive():       # 自然播完：回到開始播的地方
+            self.player.stop()
+            self.play_btn.config(text=T("ed_play"))
+            self.cursor = self._play_from
+            self._draw_cursor()
+            return
+        self.cursor = self.player.position
+        a, b = self.view
+        if self._drag is None and not a <= self.cursor <= b:
+            self._set_view(self.cursor, self.cursor + (b - a))
+        self._draw_cursor()
+        self.after(30, lambda: self._tick(thread))
+
+    def _toggle_play(self):
+        """從播放位置開始播，再按一次停在當下的位置。"""
+        if self.player.playing:
+            self._stop_preview()
+            return
+        if self.duration - self.cursor < 0.05:
+            self.cursor = 0.0
+        self._play([(self.cursor, self.duration)])
+
     def _preview(self):
-        if not self.sel:
+        """只播正在編輯的範圍。"""
+        if not self._commit_entries():
+            return
+        rng = self._range()
+        if not rng:
             messagebox.showinfo(T("ed_no_sel_t"), T("ed_no_sel"), parent=self)
             return
-        if shutil.which("ffplay") is None:
-            messagebox.showinfo(T("ed_no_ffplay_t"), T("ed_no_ffplay"),
-                                parent=self)
+        self._show_time(*rng)
+        self._play([rng])
+
+    def _kept(self) -> list:
+        """照目前清單剪完會留下的 [(開始, 結束)]。"""
+        merged = audio_tool._merge_intervals(self.segs)
+        if self.mode_var.get() == "keep":
+            return merged
+        return audio_tool._subtract_intervals([(0.0, self.duration)], merged)
+
+    def _preview_result(self):
+        """跳過被剪掉的部分播放；從播放位置前 2 秒開始，方便聽接點。"""
+        if not self.segs:
+            messagebox.showinfo(T("ed_no_seg_t"), T("ed_no_seg"), parent=self)
             return
-        self._stop_preview()
-        a, b = self.sel
-        self.play_proc = subprocess.Popen(
-            ["ffplay", "-hide_banner", "-loglevel", "error", "-nodisp",
-             "-autoexit", "-ss", f"{a:.3f}", "-t", f"{b - a:.3f}",
-             str(self.path)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+        kept = self._kept()
+        # 往回數 2 秒「留下來的」聲音，不是原始檔的 2 秒
+        lead, start = 2.0, 0.0
+        for a, b in reversed(kept):
+            b = min(b, self.cursor)
+            if b <= a:
+                continue
+            if b - a >= lead:
+                start = b - lead
+                break
+            lead -= b - a
+        ranges = [(max(a, start), b) for a, b in kept if b > start]
+        self._play(ranges or kept)
 
     def _stop_preview(self):
-        if self.play_proc is not None and self.play_proc.poll() is None:
-            self.play_proc.terminate()
-        self.play_proc = None
+        self.player.stop()
+        if not self._closed:
+            self.play_btn.config(text=T("ed_play"))
 
     # ------------------------------------------------------- 片段清單
+    def _on_list_pick(self, _event=None):
+        picked = self.rem_list.curselection()
+        if picked and self.peaks is not None:
+            # 先套用時間欄位裡還沒送出的修改；那可能讓清單重新排序
+            target = self.segs[picked[0]]
+            self._commit_entries(quiet=True)
+            self._activate(self.segs.index(target) if target in self.segs
+                           else picked[0])
+            self._show_time(*self._range())
+            if not self.player.playing:
+                self._seek(self._range()[0], scroll=False)
+
     def _add_seg(self):
+        if not self._commit_entries():
+            return
         if not self.sel:
             messagebox.showinfo(T("ed_no_sel_t"), T("ed_no_sel"), parent=self)
             return
+        self._remember()
         self.segs.append(self.sel)
         self.segs.sort()
         self.sel = None
+        self._show_range()
         self._refresh_segs()
 
     def _del_seg(self):
-        for i in reversed(self.rem_list.curselection()):
-            del self.segs[i]
+        if self.active is None:
+            return
+        self._remember()
+        del self.segs[self.active]
+        self.active = None
+        self._show_range()
         self._refresh_segs()
 
     def _clear_segs(self):
+        if self.segs:
+            self._remember()
         self.segs.clear()
+        self.active = None
+        self._show_range()
         self._refresh_segs()
 
     def _result_len(self) -> float:
-        """照目前清單剪完會剩幾秒（重疊的片段只算一次）。"""
-        total = sum(e - s for s, e in audio_tool._merge_intervals(self.segs))
-        return total if self.mode_var.get() == "keep" else self.duration - total
+        """照目前清單剪完會剩幾秒。"""
+        return sum(b - a for a, b in self._kept())
 
-    def _refresh_segs(self):
+    def _fill_list(self):
         self.rem_list.delete(0, tk.END)
         for i, (a, b) in enumerate(self.segs, 1):
             self.rem_list.insert(
-                tk.END, T("ed_item", i, fmt_time(a), fmt_time(b), b - a))
+                tk.END, T("ed_item", i, fmt_time(a, 2), fmt_time(b, 2), b - a))
+        if self.active is not None:
+            self.rem_list.selection_set(self.active)
+            self.rem_list.see(self.active)
         self.result_lbl.config(
-            text=T("ed_result", fmt_time(self._result_len()),
-                   fmt_time(self.duration)) if self.segs else "")
-        self._render()
+            text=T("ed_result", fmt_time(self._result_len(), 2),
+                   fmt_time(self.duration, 2)) if self.segs else "")
+
+    def _refresh_segs(self):
+        self._fill_list()
+        self._draw_boxes()
 
     # ------------------------------------------------------- 輸出
     def _export(self):
+        if self.peaks is None or not self._commit_entries():
+            return
+        if self.sel and messagebox.askyesno(
+                T("ed_pending_t"), T("ed_pending"), parent=self):
+            self._add_seg()
         # 自動組合時可以不選片段，代表這個檔案不剪
         if not self.segs and self.on_done is None:
             messagebox.showinfo(T("ed_no_seg_t"), T("ed_no_seg"), parent=self)
@@ -1919,10 +2398,20 @@ class CutEditor(tk.Toplevel):
         self.app._start_cmds([cmd], T("ed_export_title"), self.out_dir)
 
     def _close(self):
-        self._stop_preview()
         self.destroy()
         if self.on_cancel is not None:
             self.on_cancel()
+
+    def destroy(self):
+        # 主視窗關閉、切換語言時也會走到這裡，所以清理工作放這
+        if not self._closed:
+            self._closed = True
+            self.player.stop()
+            if self._load_proc is not None and self._load_proc.poll() is None:
+                self._load_proc.kill()
+                self._load_proc.wait()
+            shutil.rmtree(self._tmp, ignore_errors=True)
+        super().destroy()
 
 
 def main():
