@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -57,6 +58,29 @@ class DetectNonsilent(unittest.TestCase):
                          [[0, 3000]])
         self.assertEqual(audio_tool._detect_nonsilent(loud[:200], 500, -40),
                          [[0, 200]])
+
+
+class Chain(unittest.TestCase):
+    def test_order(self):
+        order = audio_tool.chain_order
+        self.assertEqual(order(["split", "merge", "normalize", "trim", "vocals", "cut"]),
+                         ["cut", "vocals", "trim", "normalize", "merge", "split"])
+        self.assertEqual(order(audio_tool.CHAIN_STEPS),
+                         ["cut", "vocals", "merge", "speakers", "trim",
+                          "normalize", "split"])
+        with self.assertRaises(SystemExit):
+            order(["nope"])
+
+    def test_nested_stage_progress(self):
+        seen = []
+        with mock.patch.object(audio_tool, "_is_tty", lambda: False), \
+                mock.patch("builtins.print", lambda *a, **k: seen.append(a[0])):
+            with audio_tool._stage(50, 100), audio_tool._stage(0, 50):
+                audio_tool._progress(0)
+                audio_tool._progress(100)
+            audio_tool._progress(100)
+            audio_tool._progress_end()
+        self.assertEqual(seen, [f"[progress] {n}" for n in (50, 75, 100)])
 
 
 class Files(unittest.TestCase):
@@ -135,6 +159,38 @@ class Files(unittest.TestCase):
             [sys.executable, audio_tool.__file__, "convert", str(src),
              "-o", str(self.dir / "o.mp3")], capture_output=True, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_cut_keep(self):
+        src = str(self.wav("b.wav", seconds=5))
+        out = audio_tool.cut_audio(src, str(self.dir / "k.wav"),
+                                   keep=["0:03-0:04", "0:01-0:02,0:01.5-0:02.5"])
+        got, full = AudioSegment.from_file(out), AudioSegment.from_file(src)
+        self.assertEqual(got.raw_data,
+                         full[1000:2500].raw_data + full[3000:4000].raw_data)
+        for kw in ({}, {"keep": ["1-2"], "remove": ["1-2"]}, {"keep": ["8-9"]}):
+            with self.assertRaises(SystemExit):
+                audio_tool.cut_audio(src, str(self.dir / "z.wav"), **kw)
+
+    def test_chain_speakers_after_merge(self):
+        """順序、檔名與中間格式；語者模型用假的代替。"""
+        calls = []
+
+        def fake(path, out_dir, name, fmt, **kw):
+            calls.append(audio_tool._media_duration(path))
+            outs = []
+            for i in (1, 2):
+                p = Path(out_dir) / f"{name}_speaker{i}.{fmt}"
+                make_audio(4, seed=i).export(p, format="wav").close()
+                outs.append(str(p))
+            return outs
+        files = [str(self.wav(f"{n}.wav", seconds=3)) for n in "ab"]
+        with mock.patch.object(audio_tool, "separate_speakers", fake):
+            out = audio_tool.run_chain(
+                files, str(self.dir / "o"), ["split", "speakers", "merge", "cut"],
+                fmt="mp3", name="n", cuts=["2:keep:0-1"], seconds=2)
+        self.assertAlmostEqual(calls[0], 4, delta=0.02)     # 3 秒 + 保留 1 秒
+        self.assertEqual({Path(p).name for p in out},
+                         {f"n_speaker{i}_{k:03d}.mp3" for i in (1, 2) for k in (0, 1)})
 
     def test_batch_same_stem_and_broken_file(self):
         src = self.dir / "in"

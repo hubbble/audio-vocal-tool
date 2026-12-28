@@ -109,6 +109,7 @@ class Gui(unittest.TestCase):
         app = self.app
         app.op_var.set(gui.T("op_split"))
         app.seg_var.set("7")
+        app.step_vars["merge"].set(True)
         app.norm_var.set(gui.T("norm_b23"))
         app.lang_var.set("English")
         app._on_lang_change()
@@ -117,15 +118,81 @@ class Gui(unittest.TestCase):
         self.app = self.new_app()
         self.assertEqual(self.app.lang, "en")
         self.assertEqual(self.app._options()["norm"], "b23")
+        self.assertEqual(self.app._steps(), ["merge"])
         self.assertEqual((self.app._op(), self.app.seg_var.get()), ("split", "7"))
 
-    def test_pipeline_progress_never_goes_back(self):
-        lines = [" 50%|███ | 1/2", "100%|███ | 2/2", "[progress] 0 x",
-                 "[progress] 50 x", "[progress] 100 x"]
-        for ln in lines:
-            self.assertTrue(self.app._emit_progress(ln, 1, 1, "pipeline"))
-        pcts = [i[3] for i in list(self.app.queue.queue) if i[0] == "pct"]
-        self.assertEqual(pcts, [45, 90, 90, 95, 99])
+    def test_chain_commands(self):
+        self.app.out_var.set(str(self.dir / "o"))
+        for d in ("x", "y"):
+            self.app._add_path(str(self.wav(f"{d}/same.wav", 1)))
+        self.assertEqual(self.commands("chain"), [])        # 沒勾任何功能
+        self.assertEqual(self.dialogs[-1][0], "showwarning")
+        for step in ("split", "trim"):
+            self.app.step_vars[step].set(True)
+        cmds = self.commands("chain", th_var="-50", seg_var="2")
+        args = [audio_tool.build_parser().parse_args(c[2:]) for c in cmds]
+        self.assertEqual([a.name for a in args],
+                         ["same_processed", "same_processed_2"])
+        self.assertEqual((args[0].silence_thresh, args[0].seconds), (-50, 120))
+        self.app.step_vars["merge"].set(True)
+        cmd, = self.commands("chain")
+        self.assertEqual(len(audio_tool.build_parser().parse_args(cmd[2:]).inputs), 2)
+        self.assertIn(" → ".join(gui.T("st_" + s) for s in ("trim", "merge", "split")),
+                      self.app.order_lbl.cget("text"))
+
+    def finish_editor(self, action):
+        """等自動組合開出來的剪輯視窗載入完，再對它做 action。"""
+        ed = self.app.chain_editor
+        self.wait(lambda: ed.peaks is not None or ed.load_error)
+        action(ed)
+
+    def test_chain_with_cut_end_to_end(self):
+        app = self.app
+        app.out_var.set(str(self.dir / "o"))
+        for n in ("a.wav", "b.wav"):
+            app._add_path(str(self.wav(n)))
+        for step in ("cut", "merge"):
+            app.step_vars[step].set(True)
+        app.fmt_var.set("wav")
+        app.op_var.set(gui.T("op_chain"))
+        app._on_op_change()
+        app._run()
+
+        def keep_two_seconds(ed):
+            ed.mode_var.set("keep")
+            ed.segs = [(1, 2), (4, 5)]
+            ed._export()
+        self.finish_editor(keep_two_seconds)
+        self.assertFalse(app.running)
+        self.finish_editor(lambda ed: ed._export())         # 第二個檔不剪
+        self.assertTrue(app.running)
+        self.wait(lambda: not app.running)
+        self.assertEqual(self.dialogs, [])
+        self.assertAlmostEqual(
+            audio_tool._media_duration(self.dir / "o" / "merged.wav"), 8, delta=0.02)
+
+    def test_chain_cancel_in_editor(self):
+        self.app.out_var.set(str(self.dir / "o"))
+        self.app._add_path(str(self.wav("a.wav")))
+        self.app.step_vars["cut"].set(True)
+        self.app.op_var.set(gui.T("op_chain"))
+        self.app._run()
+        self.finish_editor(lambda ed: ed._close())
+        self.assertIsNone(self.app.chain_editor)
+        self.assertFalse(self.app.running)
+
+    def test_editor_result_length(self):
+        ed = self.editor()
+        ed.segs = [(1, 3), (2, 4)]
+        ed.mode_var.set("remove")
+        self.assertAlmostEqual(ed._result_len(), 3, delta=0.05)
+        ed.mode_var.set("keep")
+        self.assertAlmostEqual(ed._result_len(), 3)
+        ed.mode_var.set("remove")
+        ed.segs = [(0, ed.duration)]
+        ed._export()
+        self.assertTrue(ed.winfo_exists())
+        self.assertEqual(self.dialogs[-1][0], "showwarning")
 
     def test_real_run(self):
         self.app.out_var.set(str(self.dir / "o"))
@@ -171,12 +238,12 @@ class Gui(unittest.TestCase):
     def test_editor_keeps_list_when_busy(self):
         ed = self.editor()
         ed.sel = (1, 2)
-        ed._add_removed()
+        ed._add_seg()
         self.app.running = True
         ed._export()
         self.app.running = False
         self.assertTrue(ed.winfo_exists())
-        self.assertEqual(ed.removed, [(1, 2)])
+        self.assertEqual(ed.segs, [(1, 2)])
 
 
 if __name__ == "__main__":

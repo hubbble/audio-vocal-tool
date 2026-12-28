@@ -9,10 +9,11 @@
   3. merge   : 把多個音檔合併成一個，輸出成 MP3
   4. extract : 從影片抽出聲音
   5. convert : 音訊轉檔 (mp3/wav/flac/m4a/ogg/opus)
-  6. cut     : 剪輯，把自選的時間片段剪掉
+  6. cut     : 剪輯，把自選的時間片段剪掉，或只保留自選的片段
   7. split   : 把音檔分割成多段（依秒數或等分）
   8. normalize : 音量標準化（LUFS 響度 或 峰值）
   9. speakers  : 分離不同說話人（pyannote 語者分離，需 Hugging Face token）
+ 10. chain     : 勾選多個功能，自動排好順序一次做完
 
 也提供 pipeline，一次跑完「分離人聲 → 去靜音」整套流程。
 
@@ -39,6 +40,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -229,6 +231,20 @@ def _parse_ranges(specs: list[str], total_ms: int) -> list[list[int]]:
 # （管線是文字模式，\r 會被轉成換行，所以不能靠 \r 區分進度與一般訊息）。
 PROGRESS_TAG = "[progress]"
 _progress_last = None
+_progress_span = (0.0, 100.0)      # 目前這個步驟對應到整體進度的哪一段
+
+
+@contextmanager
+def _stage(lo: float, hi: float):
+    """區塊內回報的 0~100 進度，換算成外層進度的 lo~hi（可以巢狀）。"""
+    global _progress_span
+    old = _progress_span
+    a, b = old
+    _progress_span = (a + (b - a) * lo / 100, a + (b - a) * hi / 100)
+    try:
+        yield
+    finally:
+        _progress_span = old
 
 
 def _is_tty() -> bool:
@@ -241,7 +257,8 @@ def _is_tty() -> bool:
 def _progress(pct: float, label: str = "") -> None:
     """回報 0~100 的進度；數值沒變就不重複輸出。"""
     global _progress_last
-    pct = max(0, min(100, int(pct)))
+    a, b = _progress_span
+    pct = int(a + (b - a) * max(0.0, min(100.0, pct)) / 100 + 1e-6)
     if (pct, label) == _progress_last:
         return
     _progress_last = (pct, label)
@@ -384,6 +401,38 @@ def detect_device(prefer: str = "auto") -> str:
 # --------------------------------------------------------------------------- #
 # 功能 1：人聲分離（去背景雜音 / 音樂）
 # --------------------------------------------------------------------------- #
+# Demucs 的 tqdm 進度列，例如 " 95%|████▌   | 1117.35/1175.85 [00:39<00:01]"
+_TQDM_RE = re.compile(r"(\d{1,3})(?:\.\d+)?%\|")
+
+
+def _run_demucs(cmd: list[str]) -> int:
+    """
+    執行 Demucs 子程序。
+
+    終端機：直接讓它畫自己的進度條。
+    被 GUI 讀取時：把 tqdm 進度列轉成本工具的進度回報，人聲分離只是整個流程
+    的其中一步時，百分比才能換算成整體進度。
+    """
+    if _is_tty():
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL,
+                              creationflags=_NO_WINDOW).returncode
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+    with subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+            errors="replace", env=env, creationflags=_NO_WINDOW) as proc:
+        # 文字模式下 tqdm 用的 \r 也算換行，進度列會一行一行進來
+        for line in proc.stdout:
+            line = line.strip()
+            m = _TQDM_RE.search(line)
+            if m:
+                _progress(int(m.group(1)), line.rsplit("|", 1)[-1].strip())
+            elif line:
+                print(line, flush=True)
+    _progress_end()
+    return proc.returncode
+
+
 def separate_vocals(
     input_path: str,
     output_dir: str,
@@ -436,9 +485,7 @@ def separate_vocals(
         str(in_path),
     ]
 
-    result = subprocess.run(cmd, stdin=subprocess.DEVNULL,
-                            creationflags=_NO_WINDOW)
-    if result.returncode != 0:
+    if _run_demucs(cmd) != 0:
         sys.exit("錯誤：Demucs 執行失敗，請檢查上方訊息。")
 
     # Demucs 輸出路徑：<out_dir>/<model>/<檔名>/vocals.<mp3|wav>
@@ -639,7 +686,7 @@ def merge_audio(
     bitrate: str = "320k",
 ) -> str:
     """
-    依序把多個音檔串接成一個，輸出成 MP3。
+    依序把多個音檔串接成一個，格式由輸出副檔名決定（預設 MP3）。
 
     參數：
       crossfade : 相鄰兩段交叉淡入淡出的毫秒數 (預設 0 = 直接接)
@@ -668,11 +715,11 @@ def merge_audio(
     if out_path.is_dir():
         # -o 給的是資料夾：把檔案放進去，而不是在旁邊生出「資料夾名.mp3」
         out_path = out_path / "merged.mp3"
-    elif out_path.suffix.lower() != ".mp3":
+    elif out_path.suffix.lower() not in SUPPORTED_OUT_EXTS:
         out_path = out_path.with_suffix(".mp3")
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    _info(f"輸出 MP3：{out_path} (bitrate={bitrate}) …")
+    _info(f"輸出：{out_path} …")
     _export_audio(combined, out_path, bitrate, lo=40)
 
     _info(f"完成！總長 {len(combined)/1000:.1f}s → {out_path}")
@@ -732,19 +779,24 @@ def extract_audio(
 
 
 # --------------------------------------------------------------------------- #
-# 功能 5：剪輯（移除自選片段）
+# 功能 5：剪輯（移除或只保留自選片段）
 # --------------------------------------------------------------------------- #
 def cut_audio(
     input_path: str,
     output_path: str,
-    remove: list[str],
+    remove: list[str] | None = None,
+    keep: list[str] | None = None,
 ) -> str:
     """
-    把指定的時間片段從音檔中剪掉，其餘部分接起來輸出。
+    剪輯：把 remove 的片段剪掉，或只保留 keep 的片段（兩者擇一），
+    剩下的部分依時間順序接起來輸出。
 
-    remove 是片段字串清單，例如 ["0:30-1:00", "2:10-2:45.5"]，
+    片段是字串清單，例如 ["0:30-1:00", "2:10-2:45.5"]，
     時間可用 秒 / 分:秒 / 時:分:秒。重疊的片段會自動合併。
     """
+    if bool(remove) == bool(keep):
+        sys.exit("錯誤：--remove 和 --keep 要指定其中一種，例如 --keep 1:00-2:30")
+
     _check_ffmpeg()
 
     in_path = Path(input_path)
@@ -755,25 +807,23 @@ def cut_audio(
     audio = _load_audio(in_path)
     total_ms = len(audio)
 
-    merged = _parse_ranges(remove, total_ms)
+    merged = _parse_ranges(remove or keep, total_ms)
     if not merged:
-        sys.exit("錯誤：--remove 至少要指定一個片段，例如 --remove 1:00-2:30")
+        sys.exit("錯誤：指定的片段都不在音檔範圍內"
+                 f"（總長 {total_ms / 1000:.1f} 秒）。")
 
-    keep = []
-    pos = 0
-    for s, e in merged:
-        if s > pos:
-            keep.append((pos, s))
-        pos = e
-    if pos < total_ms:
-        keep.append((pos, total_ms))
-
-    if not keep:
+    if keep:
+        kept = merged
+    else:
+        kept = _subtract_intervals([(0, total_ms)], merged)
+    if not kept:
         sys.exit("錯誤：全部片段都被剪掉了，沒有東西可輸出。")
-    result = _concat_slices(audio, keep)
+    result = _concat_slices(audio, kept)
 
     removed_s = (total_ms - len(result)) / 1000.0
-    _info(f"原長 {total_ms/1000:.1f}s，剪掉 {len(merged)} 段共 {removed_s:.1f}s "
+    what = (f"保留 {len(merged)} 段" if keep
+            else f"剪掉 {len(merged)} 段共 {removed_s:.1f}s")
+    _info(f"原長 {total_ms/1000:.1f}s，{what} "
           f"→ 剩 {len(result)/1000:.1f}s")
 
     _progress(20, "輸出")
@@ -815,7 +865,13 @@ def split_audio(
     if parts > 0:
         if duration <= 0:
             sys.exit("錯誤：無法取得音檔長度（需要 ffprobe），請改用 --seconds。")
-        # 加一點餘裕，避免浮點誤差多切出一小段
+    else:
+        # 總長剛好（或幾乎）是每段長度的整數倍時，等同於等分
+        n = round(duration / seconds)
+        if n >= 1 and abs(duration - n * seconds) < 0.1:
+            parts = n
+    if parts > 0:
+        # 加一點餘裕，避免編碼與浮點誤差在最後多切出幾毫秒的碎片
         seconds = duration / parts + 0.05
 
     src_ext = in_path.suffix.lower()
@@ -1032,6 +1088,7 @@ def separate_speakers(
     min_segment: int = 200,
     bitrate: str = "320k",
     name: str = "",
+    fmt: str = "",
 ) -> list[str]:
     """
     用 pyannote 語者分離，把不同說話人的段落切開，各自輸出成一個音檔。
@@ -1041,6 +1098,7 @@ def separate_speakers(
       keep_overlap : 預設 False = 兩人同時說話的重疊片段直接捨棄
       min_segment  : 短於這個毫秒數的碎片不輸出（預設 200ms）
       name         : 輸出檔名前綴，留空 = 原檔名
+      fmt          : 輸出格式（如 "wav"），留空 = 與原檔相同
     """
     _check_ffmpeg()
 
@@ -1164,7 +1222,7 @@ def separate_speakers(
     if overlaps and not keep_overlap:
         _info(f"重疊片段共 {overlap_ms / 1000:.1f}s，依設定捨棄。")
 
-    ext = in_path.suffix.lower()
+    ext = f".{fmt}" if fmt else in_path.suffix.lower()
     if ext not in SUPPORTED_OUT_EXTS:
         ext = ".mp3"
 
@@ -1271,13 +1329,188 @@ def pipeline(input_path: str, output_path: str, model: str = "htdemucs",
     """一次跑完：分離乾淨人聲 → 去除靜音，輸出成單一檔案。"""
     with tempfile.TemporaryDirectory() as tmp:
         # 中間檔用無損 WAV，整個流程只在最後輸出時編碼一次
-        vocals = separate_vocals(input_path, tmp, model=model, mp3=False,
-                                 device=device)
-        return trim_silence(
-            vocals, output_path,
-            silence_thresh=silence_thresh,
-            min_silence_len=min_silence_len,
-        )
+        with _stage(0, 90):
+            vocals = separate_vocals(input_path, tmp, model=model, mp3=False,
+                                     device=device)
+        with _stage(90, 100):
+            return trim_silence(
+                vocals, output_path,
+                silence_thresh=silence_thresh,
+                min_silence_len=min_silence_len,
+            )
+
+
+# --------------------------------------------------------------------------- #
+# 自動組合：勾選多個功能，排好順序一次做完
+# --------------------------------------------------------------------------- #
+CHAIN_STEPS = ("cut", "vocals", "speakers", "trim", "normalize", "merge", "split")
+# 進度條的比重：跑 AI 模型的步驟遠比其他步驟久
+_CHAIN_WEIGHT = {"vocals": 10, "speakers": 10}
+_CHAIN_LABEL = {
+    "cut": "剪輯", "vocals": "人聲分離", "speakers": "分離說話人",
+    "trim": "去靜音", "normalize": "音量標準化", "merge": "合併",
+    "split": "分割", "encode": "輸出",
+}
+
+
+def chain_order(steps) -> list[str]:
+    """
+    把勾選的步驟排成合理的執行順序。
+
+    - 剪輯最先：時間點是對著原始檔選的，先剪短後面也比較快。
+    - 人聲分離早於去靜音 / 分離說話人：有背景音樂時兩者都判斷不準。
+    - 標準化在去靜音之後：靜音會影響響度的量測。
+    - 合併在標準化之後，各檔音量才會一致；但要分離說話人時必須先合併，
+      否則每個檔案各自編號，同一個人在不同檔案裡號碼會不同。
+    - 分割最後。
+    """
+    unknown = set(steps) - set(CHAIN_STEPS)
+    if unknown:
+        sys.exit(f"錯誤：不認得的步驟 {'、'.join(sorted(unknown))}，"
+                 f"可用：{' '.join(CHAIN_STEPS)}")
+    if "speakers" in steps:
+        order = ("cut", "vocals", "merge", "speakers", "trim", "normalize",
+                 "split")
+    else:
+        order = ("cut", "vocals", "trim", "normalize", "merge", "split")
+    return [s for s in order if s in steps]
+
+
+def _parse_cut_specs(specs, n_inputs: int) -> dict[int, dict]:
+    """'2:keep:0:30-1:00,2:00-3:00' → {1: {"keep": ["0:30-1:00,…"]}}"""
+    cuts = {}
+    for spec in specs or []:
+        num, _, rest = spec.partition(":")
+        mode, _, ranges = rest.partition(":")
+        if (not num.isdigit() or not 1 <= int(num) <= n_inputs
+                or mode not in ("remove", "keep") or not ranges):
+            sys.exit(f"錯誤：--cut 格式應為 第幾個檔:remove或keep:片段，"
+                     f"例如 1:keep:0:30-1:00，收到 {spec!r}")
+        cuts[int(num) - 1] = {mode: [ranges]}
+    return cuts
+
+
+def run_chain(
+    input_paths: list[str],
+    output_dir: str,
+    steps: list[str],
+    fmt: str = "mp3",
+    bitrate: str = "320k",
+    name: str = "",
+    cuts: list[str] | None = None,
+    device: str = "auto",
+    model: str = "htdemucs",
+    silence_thresh: int = -40,
+    min_silence_len: int = 500,
+    num_speakers: int = 2,
+    token: str = "",
+    norm_mode: str = "lufs",
+    lufs: float = -16.0,
+    peak_dbfs: float = -1.0,
+    seconds: float = 300,
+) -> list[str]:
+    """
+    依 chain_order() 的順序跑完多個步驟，輸出到資料夾。
+
+    中間檔全部用無損 WAV 放在暫存資料夾，只在最後編碼一次。
+    cuts 的格式見 _parse_cut_specs；沒有指定片段的檔案不剪。
+    name 是輸出檔名前綴（多個輸入又沒有合併時，用各自的檔名）。
+    """
+    _check_ffmpeg()
+    order = chain_order(steps)
+    if not order:
+        sys.exit("錯誤：至少要選一個步驟。")
+    ext = "." + fmt.lstrip(".").lower()
+    if ext not in SUPPORTED_OUT_EXTS:
+        sys.exit(f"錯誤：不支援的輸出格式 {ext}，"
+                 f"支援：{' '.join(SUPPORTED_OUT_EXTS)}")
+    for p in input_paths:
+        if not Path(p).is_file():
+            sys.exit(f"錯誤：找不到輸入檔 {p}")
+    cut_specs = _parse_cut_specs(cuts, len(input_paths))
+    if "cut" in order and not cut_specs:
+        _info("沒有指定要剪的片段，略過剪輯。")
+        order.remove("cut")
+    if "split" in order and seconds <= 0:
+        sys.exit("錯誤：每段長度必須大於 0。")
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 目前手上的檔案：(路徑, 最後要用的檔名前綴)
+    single = len(input_paths) == 1 or "merge" in order
+    items = []
+    for p in input_paths:
+        stem = name if name and single else f"{Path(p).stem}_processed"
+        k, base = 2, stem
+        while not single and any(stem.lower() == n.lower() for _, n in items):
+            stem, k = f"{base}_{k}", k + 1
+        items.append((str(p), stem))
+
+    # 分割會直接寫出成品，否則最後補一步編碼
+    todo = order if order[-1] == "split" else order + ["encode"]
+    _info("執行順序：" + " → ".join(_CHAIN_LABEL[s] for s in todo))
+    total = sum(_CHAIN_WEIGHT.get(s, 1) for s in todo)
+    done = 0
+    results = []
+
+    with tempfile.TemporaryDirectory() as tmp:
+        for k, step in enumerate(todo, 1):
+            _info(f"=== 步驟 {k}/{len(todo)}：{_CHAIN_LABEL[step]} ===")
+            weight = _CHAIN_WEIGHT.get(step, 1)
+            work = Path(tmp) / f"{k}"
+            work.mkdir()
+            nxt = []
+            with _stage(100 * done / total, 100 * (done + weight) / total):
+                if step == "merge":
+                    if len(items) > 1:
+                        out = merge_audio([p for p, _ in items],
+                                          str(work / "merged.wav"))
+                        items = [(out, name or "merged")]
+                    done += weight
+                    continue
+                for i, (path, stem) in enumerate(items):
+                    # 暫存檔用編號命名，不受原檔名的特殊字元與長度影響
+                    dst = str(work / f"{i}.wav")
+                    with _stage(100 * i / len(items),
+                                100 * (i + 1) / len(items)):
+                        if step == "cut":
+                            if i in cut_specs:
+                                path = cut_audio(path, dst, **cut_specs[i])
+                        elif step == "vocals":
+                            path = separate_vocals(
+                                path, str(work), model=model, mp3=False,
+                                device=device, name=str(i))
+                        elif step == "trim":
+                            path = trim_silence(
+                                path, dst, silence_thresh=silence_thresh,
+                                min_silence_len=min_silence_len)
+                        elif step == "normalize":
+                            path = normalize_audio(
+                                path, dst, mode=norm_mode, lufs=lufs,
+                                peak_dbfs=peak_dbfs)
+                        elif step == "speakers":
+                            for p in separate_speakers(
+                                    path, str(work), num_speakers=num_speakers,
+                                    device=device, token=token, name=str(i),
+                                    fmt="wav"):
+                                tail = Path(p).stem[len(str(i)):]
+                                nxt.append((p, stem + tail))
+                            continue
+                        elif step == "split":
+                            results += split_audio(
+                                path, str(out_dir), seconds=seconds, fmt=fmt,
+                                bitrate=bitrate, name=stem)
+                        elif step == "encode":
+                            results.append(convert_audio(
+                                path, str(out_dir / f"{stem}{ext}"),
+                                bitrate=bitrate))
+                    nxt.append((path, stem))
+            items = nxt
+            done += weight
+
+    _info(f"全部步驟完成！共輸出 {len(results)} 個檔案到 {out_dir}")
+    return results
 
 
 # --------------------------------------------------------------------------- #
@@ -1379,12 +1612,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_c.add_argument("--bitrate", default="320k", help="有損格式位元率 (預設 320k)")
 
     # cut
-    p_x = sub.add_parser("cut", help="剪輯：把自選的時間片段剪掉")
+    p_x = sub.add_parser("cut", help="剪輯：剪掉自選的時間片段，或只保留它們")
     p_x.add_argument("input", help="輸入音檔")
     p_x.add_argument("-o", "--output", required=True,
                      help="輸出檔 (副檔名決定格式，例如 cut.mp3)")
-    p_x.add_argument("--remove", action="append", required=True,
-                     metavar="START-END",
+    g_x = p_x.add_mutually_exclusive_group(required=True)
+    g_x.add_argument("--keep", action="append", metavar="START-END",
+                     help="只保留這些片段，其餘剪掉（寫法同 --remove）")
+    g_x.add_argument("--remove", action="append", metavar="START-END",
                      help="要剪掉的片段，可重複指定或用逗號分隔多段，"
                           "例如 --remove 0:30-1:00 --remove 2:10-2:45.5")
 
@@ -1450,6 +1685,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_k.add_argument("--name", default="",
                      help="輸出檔名前綴，預設為輸入檔名")
 
+    # chain
+    p_h = sub.add_parser(
+        "chain", help="選多個功能，自動排好順序一次做完")
+    p_h.add_argument("inputs", nargs="+", help="一個或多個輸入檔")
+    p_h.add_argument("-o", "--output", required=True, help="輸出資料夾")
+    p_h.add_argument("--steps", required=True,
+                     help="要做的功能，逗號分隔、順序不拘：" + ",".join(CHAIN_STEPS))
+    p_h.add_argument("--cut", action="append", metavar="N:MODE:RANGES",
+                     help="剪輯步驟的片段：第幾個檔:remove 或 keep:片段，"
+                          "例如 1:keep:0:30-1:00,2:00-3:00")
+    p_h.add_argument("--fmt", default="mp3", help="輸出格式 (預設 mp3)")
+    p_h.add_argument("--bitrate", default="320k", help="有損格式位元率 (預設 320k)")
+    p_h.add_argument("--name", default="", help="輸出檔名前綴")
+    p_h.add_argument("-d", "--device", default="auto",
+                     choices=["auto", "cuda", "cpu"], help="運算裝置")
+    p_h.add_argument("-m", "--model", default="htdemucs", help="Demucs 模型")
+    p_h.add_argument("--silence-thresh", type=int, default=-40)
+    p_h.add_argument("--min-silence-len", type=int, default=500)
+    p_h.add_argument("--speakers", type=int, default=2,
+                     help="說話人數，0 = 自動偵測 (預設 2)")
+    p_h.add_argument("--token", default="", help="Hugging Face token")
+    p_h.add_argument("--mode", default="lufs", choices=["lufs", "peak"],
+                     help="標準化方式 (預設 lufs)")
+    p_h.add_argument("--lufs", type=float, default=-16.0)
+    p_h.add_argument("--peak-dbfs", type=float, default=-1.0)
+    p_h.add_argument("--seconds", type=float, default=300,
+                     help="分割時每段長度（秒，預設 300）")
+
     # gpu
     sub.add_parser("gpu", help="檢查 GPU / PyTorch 是否可用")
 
@@ -1494,7 +1757,8 @@ def main(argv=None) -> None:
     elif args.command == "convert":
         convert_audio(args.input, args.output, bitrate=args.bitrate)
     elif args.command == "cut":
-        cut_audio(args.input, args.output, remove=args.remove)
+        cut_audio(args.input, args.output, remove=args.remove,
+                  keep=args.keep)
     elif args.command == "normalize":
         normalize_audio(args.input, args.output, mode=args.mode,
                         lufs=args.lufs, tp=args.tp,
@@ -1509,6 +1773,16 @@ def main(argv=None) -> None:
         split_audio(args.input, args.output, seconds=args.seconds,
                     parts=args.parts, fmt=args.fmt, bitrate=args.bitrate,
                     name=args.name)
+    elif args.command == "chain":
+        run_chain(args.inputs, args.output,
+                  [s.strip() for s in args.steps.split(",") if s.strip()],
+                  fmt=args.fmt, bitrate=args.bitrate, name=args.name,
+                  cuts=args.cut, device=args.device, model=args.model,
+                  silence_thresh=args.silence_thresh,
+                  min_silence_len=args.min_silence_len,
+                  num_speakers=args.speakers, token=args.token,
+                  norm_mode=args.mode, lufs=args.lufs,
+                  peak_dbfs=args.peak_dbfs, seconds=args.seconds)
     elif args.command == "batch":
         batch_process(args.input_dir, args.output, op=args.op,
                       device=args.device, recursive=args.recursive,
