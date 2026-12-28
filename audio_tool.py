@@ -44,9 +44,11 @@ from pathlib import Path
 
 # 支援的副檔名
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv",
-              ".m4v", ".wmv", ".ts", ".mpg", ".mpeg", ".3gp"}
+              ".m4v", ".wmv", ".ts", ".mpg", ".mpeg", ".3gp",
+              ".mts", ".m2ts", ".vob"}
 AUDIO_EXTS = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg",
-              ".wma", ".opus", ".aiff", ".alac"}
+              ".wma", ".opus", ".aiff", ".alac", ".m4b", ".mka",
+              ".amr", ".ac3", ".caf"}
 MEDIA_EXTS = VIDEO_EXTS | AUDIO_EXTS
 
 
@@ -72,6 +74,17 @@ def _import_pydub():
         sys.exit("錯誤：缺少 pydub。請執行：py -m pip install pydub")
 
 
+def _load_audio(path):
+    """用 pydub 解碼；讀不了的檔案只回報原因，不要噴出整串 traceback。"""
+    AudioSegment, _ = _import_pydub()
+    try:
+        return AudioSegment.from_file(path)
+    except Exception as e:
+        lines = [ln for ln in str(e).splitlines() if ln.strip()]
+        sys.exit(f"錯誤：無法讀取 {Path(path).name}，檔案可能損毀或不含聲音。"
+                 f"（{lines[-1].strip() if lines else type(e).__name__}）")
+
+
 def _info(msg: str) -> None:
     print(f"[audio_tool] {msg}", flush=True)
 
@@ -92,21 +105,62 @@ def _python_exe() -> str:
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
+def _vorbis_quality(bitrate: str) -> str:
+    """
+    位元率 → libvorbis 的 VBR 品質值（數字是立體聲 44.1kHz 的約略對應）。
+
+    不用 -b:a：單聲道或低取樣率配 320k 會超出 Vorbis 的範圍，直接編碼失敗。
+    """
+    m = re.match(r"\d+", bitrate)
+    kbps = int(m.group()) if m else 320
+    for limit, q in ((320, 9), (256, 8), (224, 7), (192, 6), (160, 5), (128, 4)):
+        if kbps >= limit:
+            return str(q)
+    return "3"
+
+
+def _is_hires(path) -> bool:
+    """來源是否為超過 16-bit 的無損音訊（輸出 WAV 時才值得保留 24-bit）。"""
+    if shutil.which("ffprobe") is None:
+        return False
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0",
+         "-show_entries", "stream=codec_name,sample_fmt",
+         "-of", "default=nw=1", str(path)],
+        capture_output=True, text=True, creationflags=_NO_WINDOW)
+    info = dict(ln.split("=", 1) for ln in r.stdout.splitlines() if "=" in ln)
+    codec = info.get("codec_name", "")
+    if not (codec.startswith("pcm_") or codec in ("flac", "alac")):
+        return False
+    return info.get("sample_fmt", "") not in ("u8", "u8p", "s16", "s16p", "")
+
+
 # 各輸出格式對應的 ffmpeg 編碼參數（bitrate 只對有損格式有意義）
-def _codec_args(ext: str, bitrate: str = "320k") -> list[str]:
+def _codec_args(ext: str, bitrate: str = "320k", src=None) -> list[str] | None:
+    """src 給來源檔時，24-bit 以上的無損來源輸出 WAV 會維持 24-bit。"""
     table = {
         ".mp3":  ["-c:a", "libmp3lame", "-b:a", bitrate],
         ".wav":  ["-c:a", "pcm_s16le"],
         ".flac": ["-c:a", "flac"],
         ".m4a":  ["-c:a", "aac", "-b:a", bitrate],
         ".aac":  ["-c:a", "aac", "-b:a", bitrate],
-        ".ogg":  ["-c:a", "libvorbis", "-b:a", bitrate],
+        ".ogg":  ["-c:a", "libvorbis", "-q:a", _vorbis_quality(bitrate)],
         ".opus": ["-c:a", "libopus", "-b:a", "128k"],
+        ".aiff": ["-c:a", "pcm_s16be"],
     }
+    if ext == ".wav" and src is not None and _is_hires(src):
+        return ["-c:a", "pcm_s24le"]
     return table.get(ext)
 
 
 SUPPORTED_OUT_EXTS = (".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus")
+
+
+def _reject_same_file(in_path: Path, out_path: Path) -> None:
+    """ffmpeg 不能邊讀邊寫同一個檔案，先擋下來並講清楚原因。"""
+    if out_path.exists() and os.path.samefile(in_path, out_path):
+        sys.exit(f"錯誤：輸出檔和輸入檔是同一個檔案（{in_path.name}），"
+                 "請換輸出資料夾或檔名。")
 
 
 def _media_duration(path) -> float:
@@ -257,13 +311,36 @@ def _concat_slices(audio, ranges):
     return audio._spawn(b"".join(audio[s:e].raw_data for s, e in ranges))
 
 
-def _export_audio(seg, out_path: Path, bitrate: str = "320k") -> None:
-    """用 pydub 輸出音檔，格式由副檔名決定（處理 m4a/aac 的 muxer 名稱）。"""
+def _export_audio(seg, out_path: Path, bitrate: str = "320k",
+                  lo: float = 0.0, hi: float = 100.0) -> None:
+    """
+    把 pydub 音訊輸出成檔案，格式由副檔名決定。
+
+    編碼通常是最花時間的一步，所以不用 seg.export()（沒有進度），改成自己
+    寫暫存 WAV 再交給 ffmpeg；lo / hi 是這一步在整體進度中的區段。
+    """
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    ext = out_path.suffix.lstrip(".").lower() or "mp3"
-    fmt = {"m4a": "ipod", "aac": "adts"}.get(ext, ext)
-    kwargs = {"bitrate": bitrate} if ext in ("mp3", "m4a", "aac", "ogg") else {}
-    seg.export(out_path, format=fmt, **kwargs)
+    ext = out_path.suffix.lower()
+    if ext == ".wav":
+        seg.export(out_path, format="wav").close()
+        _progress(hi, "輸出")
+        _progress_end()
+        return
+    codec = _codec_args(ext or ".mp3", bitrate)
+    if codec is None:
+        sys.exit(f"錯誤：不支援的輸出格式 {ext}，"
+                 f"支援：{' '.join(SUPPORTED_OUT_EXTS)}")
+    muxer = [] if ext else ["-f", "mp3"]
+    with tempfile.TemporaryDirectory() as tmp:
+        wav = Path(tmp) / "audio.wav"
+        seg.export(wav, format="wav").close()
+        rc, _ = _run_ffmpeg(
+            ["-y", "-loglevel", "error", "-i", str(wav)] + codec + muxer
+            + [str(out_path)],
+            duration=len(seg) / 1000.0, label="輸出", lo=lo, hi=hi)
+    _progress_end()
+    if rc != 0:
+        sys.exit("錯誤：ffmpeg 輸出失敗。")
 
 
 def detect_device(prefer: str = "auto") -> str:
@@ -313,10 +390,12 @@ def separate_vocals(
     model: str = "htdemucs",
     mp3: bool = True,
     device: str = "auto",
+    name: str = "",
 ) -> str:
     """
     使用 Demucs 把人聲從背景音樂 / 雜音中分離出來。
 
+    name 是結果子資料夾的名稱，留空 = 輸入檔名。
     回傳分離後「人聲」檔案的路徑。
     """
     in_path = Path(input_path)
@@ -332,21 +411,26 @@ def separate_vocals(
     except ImportError:
         sys.exit("錯誤：缺少 demucs。請執行：py -m pip install demucs")
 
-    dev = detect_device(device)
-    _info(f"開始用 Demucs ({model}, device={dev}) 分離人聲，"
+    # 裝置由子程序自己判斷（見 _demucs_entry）：在這裡判斷的話得先載入一次
+    # torch，子程序又要再載入一次，每個檔案白等一兩秒。
+    _info(f"開始用 Demucs ({model}, device={device}) 分離人聲，"
           f"第一次會自動下載模型，請稍候…")
 
     # 不直接跑「python -m demucs」，而是透過本檔的隱藏入口 _demucs：
     # torchaudio 2.9 存 WAV/FLAC 會走 torchcodec，與本機 ffmpeg 8 不相容，
     # 入口會把 Demucs 的存檔函式換成純標準庫的 WAV 寫入（見 _demucs_entry），
     # 這樣 --wav 才是真正無損，而不是「先存 MP3 再解回 WAV」。
-    # --two-stems=vocals 只切出「人聲」與「其餘」兩軌，速度較快也更乾淨
+    # --two-stems=vocals 只輸出「人聲」與「其餘」兩軌
     fmt_args = (["--mp3", "--mp3-bitrate", "320"] if mp3 else ["--int24"])
+    name = name or in_path.stem
+    # Demucs 會對樣板做 str.format，檔名本身的大括號要跳脫
+    template = name.replace("{", "{{").replace("}", "}}") + "/{stem}.{ext}"
     cmd = [
         _python_exe(), str(Path(__file__).resolve()), "_demucs",
         "-n", model,
         "--two-stems", "vocals",
-        "-d", dev,
+        "-d", device,
+        "--filename", template,
         *fmt_args,
         "-o", str(out_dir),
         str(in_path),
@@ -359,7 +443,7 @@ def separate_vocals(
 
     # Demucs 輸出路徑：<out_dir>/<model>/<檔名>/vocals.<mp3|wav>
     ext = "mp3" if mp3 else "wav"
-    stem_dir = out_dir / model / in_path.stem
+    stem_dir = out_dir / model / name
     vocals_file = stem_dir / f"vocals.{ext}"
     if not vocals_file.is_file():
         sys.exit(f"錯誤：找不到分離後的人聲檔，預期位置 {vocals_file}")
@@ -408,6 +492,11 @@ def _demucs_entry(argv: list[str]) -> None:
     繞過 torchaudio.save（在本環境會因 torchcodec 失敗）。MP3 維持 Demucs 原本的
     lameenc 路徑。
     """
+    argv = list(argv)
+    if "-d" in argv:
+        i = argv.index("-d") + 1
+        argv[i] = detect_device(argv[i])
+
     import demucs.separate as sep
 
     original = sep.save_audio
@@ -426,6 +515,67 @@ def _demucs_entry(argv: list[str]) -> None:
 # --------------------------------------------------------------------------- #
 # 功能 2：去除無聲 / 空白片段
 # --------------------------------------------------------------------------- #
+def _detect_nonsilent(audio, min_silence_len: int, silence_thresh: float,
+                      seek_step: int = 10) -> list[list[int]]:
+    """
+    pydub.silence.detect_nonsilent 的 numpy 版，判定規則與結果相同，快數倍。
+
+    pydub 每移動一格就重算整個視窗的 RMS；這裡先把所有視窗邊界之間的能量
+    加總好，再用累積和相減得到每個視窗的 RMS。沒有 numpy 時退回 pydub。
+    """
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    dtype = {2: "<i2", 4: "<i4"}.get(audio.sample_width)
+    total_ms = len(audio)
+    if np is None or dtype is None or total_ms < min_silence_len:
+        _, detect_nonsilent = _import_pydub()
+        return detect_nonsilent(audio, min_silence_len=min_silence_len,
+                                silence_thresh=silence_thresh,
+                                seek_step=seek_step)
+
+    last = total_ms - min_silence_len
+    starts = np.arange(0, last + 1, seek_step)
+    if last % seek_step:
+        starts = np.append(starts, last)
+
+    samples = np.frombuffer(audio.raw_data, dtype=dtype)
+    ch = audio.channels
+    per_ms = audio.frame_rate / 1000.0
+    n_frames = len(samples) // ch
+    begin = (starts * per_ms).astype(np.int64)
+    end = ((starts + min_silence_len) * per_ms).astype(np.int64)
+
+    # 視窗邊界（影格）→ 從頭到該處的能量；一次只展開一小塊，長檔也不吃記憶體
+    edges = np.unique(np.minimum(np.concatenate([[0], begin, end]), n_frames))
+    energy = np.zeros(len(edges))
+    chunk = 2000
+    for i in range(0, len(edges) - 1, chunk):
+        part = edges[i:i + chunk + 1]
+        block = samples[part[0] * ch:part[-1] * ch].astype(np.float64)
+        block *= block
+        energy[i + 1:i + len(part)] = np.add.reduceat(
+            block, (part[:-1] - part[0]) * ch)
+    energy = np.cumsum(energy)
+
+    def upto(frames):
+        return energy[np.searchsorted(edges, np.minimum(frames, n_frames))]
+
+    rms = np.floor(np.sqrt((upto(end) - upto(begin)) / ((end - begin) * ch)))
+    limit = 10 ** (silence_thresh / 20) * audio.max_possible_amplitude
+    silent = _merge_intervals(
+        (s, s + min_silence_len) for s in starts[rms <= limit].tolist())
+    keep, pos = [], 0
+    for s, e in silent:
+        if s > pos:
+            keep.append([pos, s])
+        pos = e
+    if pos < total_ms:
+        keep.append([pos, total_ms])
+    return keep
+
+
 def trim_silence(
     input_path: str,
     output_path: str,
@@ -441,7 +591,6 @@ def trim_silence(
       min_silence_len: 連續靜音超過幾毫秒才會被移除 (預設 500ms)
       keep_padding   : 每段有聲片段前後各保留多少毫秒，避免切太死 (預設 100ms)
     """
-    AudioSegment, detect_nonsilent = _import_pydub()
     _check_ffmpeg()
 
     in_path = Path(input_path)
@@ -449,17 +598,14 @@ def trim_silence(
         sys.exit(f"錯誤：找不到輸入檔 {in_path}")
 
     _info(f"讀取 {in_path} …")
-    audio = AudioSegment.from_file(in_path)
+    audio = _load_audio(in_path)
+
+    _progress(15, "偵測靜音")
 
     _info("偵測有聲片段…")
-    # seek_step 預設 1ms，是純 Python 逐毫秒計算，長檔會跑很久；
-    # 10ms 一步快約 10 倍，邊界誤差遠小於 keep_padding。
-    nonsilent = detect_nonsilent(
-        audio,
-        min_silence_len=min_silence_len,
-        silence_thresh=silence_thresh,
-        seek_step=10,
-    )
+    # 10ms 一步，邊界誤差遠小於 keep_padding
+    nonsilent = _detect_nonsilent(audio, min_silence_len, silence_thresh)
+    _progress(25, "輸出")
 
     if not nonsilent:
         sys.exit("警告：整段都被判定為靜音，請調低 --silence-thresh (例如 -50)。")
@@ -477,7 +623,7 @@ def trim_silence(
           f"(移除約 {removed:.1f}s)")
 
     out_path = Path(output_path)
-    _export_audio(result, out_path)
+    _export_audio(result, out_path, lo=25)
 
     _info(f"完成！輸出：{out_path}")
     return str(out_path)
@@ -498,19 +644,19 @@ def merge_audio(
     參數：
       crossfade : 相鄰兩段交叉淡入淡出的毫秒數 (預設 0 = 直接接)
     """
-    AudioSegment, _ = _import_pydub()
     _check_ffmpeg()
 
     if len(input_paths) < 1:
         sys.exit("錯誤：至少要提供一個輸入檔。")
 
     combined = None
-    for p in input_paths:
+    for i, p in enumerate(input_paths):
         path = Path(p)
         if not path.is_file():
             sys.exit(f"錯誤：找不到輸入檔 {path}")
         _info(f"加入 {path} …")
-        seg = AudioSegment.from_file(path)
+        _progress(40 * i / len(input_paths), "讀取")
+        seg = _load_audio(path)
         if combined is None:
             combined = seg
         else:
@@ -527,7 +673,7 @@ def merge_audio(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     _info(f"輸出 MP3：{out_path} (bitrate={bitrate}) …")
-    combined.export(out_path, format="mp3", bitrate=bitrate)
+    _export_audio(combined, out_path, bitrate, lo=40)
 
     _info(f"完成！總長 {len(combined)/1000:.1f}s → {out_path}")
     return str(out_path)
@@ -553,10 +699,11 @@ def convert_audio(
 
     out_path = Path(output_path)
     ext = out_path.suffix.lower()
-    codec = _codec_args(ext, bitrate)
+    codec = _codec_args(ext, bitrate, src=in_path)
     if codec is None:
         sys.exit(f"錯誤：不支援的輸出格式 {ext or '(無副檔名)'}，"
                  f"支援：{' '.join(SUPPORTED_OUT_EXTS)}")
+    _reject_same_file(in_path, out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     _info(f"轉檔 {in_path.name} → {out_path.name} …")
@@ -598,7 +745,6 @@ def cut_audio(
     remove 是片段字串清單，例如 ["0:30-1:00", "2:10-2:45.5"]，
     時間可用 秒 / 分:秒 / 時:分:秒。重疊的片段會自動合併。
     """
-    AudioSegment, _ = _import_pydub()
     _check_ffmpeg()
 
     in_path = Path(input_path)
@@ -606,7 +752,7 @@ def cut_audio(
         sys.exit(f"錯誤：找不到輸入檔 {in_path}")
 
     _info(f"讀取 {in_path} …")
-    audio = AudioSegment.from_file(in_path)
+    audio = _load_audio(in_path)
     total_ms = len(audio)
 
     merged = _parse_ranges(remove, total_ms)
@@ -630,8 +776,9 @@ def cut_audio(
     _info(f"原長 {total_ms/1000:.1f}s，剪掉 {len(merged)} 段共 {removed_s:.1f}s "
           f"→ 剩 {len(result)/1000:.1f}s")
 
+    _progress(20, "輸出")
     out_path = Path(output_path)
-    _export_audio(result, out_path)
+    _export_audio(result, out_path, lo=20)
     _info(f"完成！輸出：{out_path}")
     return str(out_path)
 
@@ -646,6 +793,7 @@ def split_audio(
     parts: int = 0,
     fmt: str = "",
     bitrate: str = "320k",
+    name: str = "",
 ) -> list[str]:
     """
     把音檔切成多段，輸出到資料夾（檔名為 原檔名_000、_001…）。
@@ -654,6 +802,7 @@ def split_audio(
       seconds : 每段長度（秒）
       parts   : 或改成「等分成幾段」（需要 ffprobe 取得總長）
       fmt     : 輸出格式（如 "mp3"），留空 = 與原檔相同
+      name    : 輸出檔名前綴，留空 = 原檔名
     """
     _check_ffmpeg()
     in_path = Path(input_path)
@@ -672,29 +821,35 @@ def split_audio(
     src_ext = in_path.suffix.lower()
     ext = "." + fmt.lstrip(".").lower() if fmt else (
         src_ext if src_ext in SUPPORTED_OUT_EXTS else ".mp3")
-    codec = _codec_args(ext, bitrate)
+    codec = _codec_args(ext, bitrate, src=in_path)
     if codec is None:
         sys.exit(f"錯誤：不支援的輸出格式 {ext}，支援：{' '.join(SUPPORTED_OUT_EXTS)}")
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    pattern = out_dir / f"{in_path.stem}_%03d{ext}"
+    # 這是 ffmpeg 的檔名樣板，路徑本身的 % 要寫成 %%
+    prefix = f"{out_dir / (name or in_path.stem)}_"
+    pattern = prefix.replace("%", "%%") + f"%03d{ext}"
 
     # 格式不變的話直接串流複製，不重新編碼（快很多、無損）
     if ext == src_ext:
         codec = ["-c:a", "copy"]
 
     _info(f"分割 {in_path.name}（每段 {seconds:.0f} 秒）…")
-    rc, _ = _run_ffmpeg(
-        ["-y", "-loglevel", "error", "-i", str(in_path), "-vn"] + codec
-        + ["-f", "segment", "-segment_time", f"{seconds:g}",
-           "-reset_timestamps", "1", str(pattern)],
-        duration=duration)
-    _progress_end()
-    if rc != 0:
-        sys.exit("錯誤：ffmpeg 分割失敗。")
-
-    outputs = sorted(str(p) for p in out_dir.glob(f"{in_path.stem}_[0-9][0-9][0-9]{ext}"))
+    with tempfile.TemporaryDirectory() as tmp:
+        # 由 ffmpeg 列出這次產生的檔案；用萬用字元去找會混進上次留下的段落
+        seg_list = Path(tmp) / "segments.txt"
+        rc, _ = _run_ffmpeg(
+            ["-y", "-loglevel", "error", "-i", str(in_path), "-vn"] + codec
+            + ["-f", "segment", "-segment_time", f"{seconds:g}",
+               "-segment_list", str(seg_list), "-segment_list_type", "flat",
+               "-reset_timestamps", "1", pattern],
+            duration=duration)
+        _progress_end()
+        if rc != 0:
+            sys.exit("錯誤：ffmpeg 分割失敗。")
+        outputs = [str(out_dir / Path(ln).name) for ln in
+                   seg_list.read_text(encoding="utf-8").splitlines() if ln]
     _info(f"完成！共 {len(outputs)} 段，輸出在 {out_dir}")
     return outputs
 
@@ -740,16 +895,16 @@ def normalize_audio(
 
     out_path = Path(output_path)
     ext = out_path.suffix.lower()
-    codec = _codec_args(ext, bitrate)
+    codec = _codec_args(ext, bitrate, src=in_path)
     if codec is None:
         sys.exit(f"錯誤：不支援的輸出格式 {ext or '(無副檔名)'}，"
                  f"支援：{' '.join(SUPPORTED_OUT_EXTS)}")
+    _reject_same_file(in_path, out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     # --- 峰值模式：pydub 直接加增益 ---
     if mode == "peak":
-        AudioSegment, _ = _import_pydub()
-        audio = AudioSegment.from_file(in_path)
+        audio = _load_audio(in_path)
         peak = audio.max_dBFS
         if peak == float("-inf"):
             sys.exit("錯誤：整段都是靜音，無法做峰值標準化。")
@@ -792,7 +947,8 @@ def normalize_audio(
         _info("量測失敗，改用單段式 loudnorm。")
 
     # loudnorm 內部會升到 192kHz，輸出時降回原取樣率
-    sr = _media_sample_rate(in_path)
+    # （Opus 只接受 48kHz 體系的取樣率，一律用 48000）
+    sr = 48000 if ext == ".opus" else _media_sample_rate(in_path)
     _info("第 2 步：套用標準化並輸出…")
     rc, _ = _run_ffmpeg(
         ["-y", "-loglevel", "error", "-i", str(in_path), "-vn",
@@ -875,6 +1031,7 @@ def separate_speakers(
     keep_overlap: bool = False,
     min_segment: int = 200,
     bitrate: str = "320k",
+    name: str = "",
 ) -> list[str]:
     """
     用 pyannote 語者分離，把不同說話人的段落切開，各自輸出成一個音檔。
@@ -883,8 +1040,8 @@ def separate_speakers(
       num_speakers : 說話人數（0 = 自動偵測）
       keep_overlap : 預設 False = 兩人同時說話的重疊片段直接捨棄
       min_segment  : 短於這個毫秒數的碎片不輸出（預設 200ms）
+      name         : 輸出檔名前綴，留空 = 原檔名
     """
-    AudioSegment, _ = _import_pydub()
     _check_ffmpeg()
 
     in_path = Path(input_path)
@@ -927,7 +1084,7 @@ def separate_speakers(
     pipe.to(torch.device(dev))
 
     _info(f"讀取並解碼 {in_path.name} …")
-    audio = AudioSegment.from_file(in_path)
+    audio = _load_audio(in_path)
     total_ms = len(audio)
     # pyannote 吃 16kHz 單聲道；用 pydub 解碼再轉 tensor，
     # 完全繞過 torchaudio/torchcodec（在 ROCm 環境不可用）
@@ -1021,8 +1178,8 @@ def separate_speakers(
             _info(f"說話人 {i}（{label}）扣掉重疊後沒有可輸出的片段，跳過。")
             continue
         spk_audio = _concat_slices(audio, segs)
-        out_path = out_dir / f"{in_path.stem}_speaker{i}{ext}"
-        _export_audio(spk_audio, out_path, bitrate)
+        out_path = out_dir / f"{name or in_path.stem}_speaker{i}{ext}"
+        _export_audio(spk_audio, out_path, bitrate, lo=95)
         _info(f"說話人 {i}（{label}）：{len(segs)} 段，"
               f"共 {len(spk_audio) / 1000:.1f}s → {out_path.name}")
         outputs.append(str(out_path))
@@ -1071,29 +1228,35 @@ def batch_process(
 
     _info(f"找到 {len(files)} 個檔案，開始批次 {op} …")
     outputs = []
+    used = set()
     for i, f in enumerate(files, 1):
         _info(f"--- [{i}/{len(files)}] {f.name} ---")
+        # 同一批裡主檔名相同的（a.mp4 和 a.mkv、不同子資料夾）不要互相覆蓋
+        stem, k = f.stem, 2
+        while stem.lower() in used:
+            stem, k = f"{f.stem}_{k}", k + 1
+        used.add(stem.lower())
         try:
             if op == "extract":
-                out = extract_audio(str(f), str(out_dir / (f.stem + ".mp3")))
+                out = extract_audio(str(f), str(out_dir / (stem + ".mp3")))
             elif op == "vocals":
                 out = separate_vocals(str(f), str(out_dir),
-                                      model=model, device=device)
+                                      model=model, device=device, name=stem)
             elif op == "trim":
-                out = trim_silence(str(f), str(out_dir / (f.stem + "_clean.mp3")),
+                out = trim_silence(str(f), str(out_dir / (stem + "_clean.mp3")),
                                    silence_thresh=silence_thresh,
                                    min_silence_len=min_silence_len)
             elif op == "pipeline":
-                out = pipeline(str(f), str(out_dir / (f.stem + "_vocal_clean.mp3")),
+                out = pipeline(str(f), str(out_dir / (stem + "_vocal_clean.mp3")),
                                model=model, device=device,
                                silence_thresh=silence_thresh,
                                min_silence_len=min_silence_len)
             else:
                 sys.exit(f"錯誤：不支援的批次操作 {op}")
             outputs.append(out)
-        except SystemExit as e:
-            # 單一檔失敗不中斷整批
-            _info(f"  ⚠ 跳過 {f.name}：{e}")
+        except (SystemExit, Exception) as e:
+            # 單一檔失敗（含損毀檔讓 pydub 丟出的例外）不中斷整批
+            _info(f"  跳過 {f.name}：{e}")
 
     _info(f"批次完成，成功 {len(outputs)}/{len(files)} 個。輸出在 {out_dir}")
     return outputs
@@ -1167,6 +1330,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_v.add_argument("-d", "--device", default="auto",
                      choices=["auto", "cuda", "cpu"],
                      help="運算裝置：auto 自動偵測 / cuda 用 GPU(含AMD ROCm) / cpu")
+    p_v.add_argument("--name", default="",
+                     help="結果子資料夾名稱，預設為輸入檔名")
 
     # trim
     p_t = sub.add_parser("trim", help="去除無聲 / 空白片段")
@@ -1234,6 +1399,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_s.add_argument("--fmt", default="",
                      help="輸出格式（如 mp3），預設與原檔相同")
     p_s.add_argument("--bitrate", default="320k", help="有損格式位元率 (預設 320k)")
+    p_s.add_argument("--name", default="",
+                     help="輸出檔名前綴，預設為輸入檔名")
 
     # batch
     p_b = sub.add_parser("batch", help="批次處理整個資料夾")
@@ -1280,6 +1447,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_k.add_argument("--min-segment", type=int, default=200,
                      help="短於這個毫秒數的碎片不輸出 (預設 200)")
     p_k.add_argument("--bitrate", default="320k", help="有損格式位元率 (預設 320k)")
+    p_k.add_argument("--name", default="",
+                     help="輸出檔名前綴，預設為輸入檔名")
 
     # gpu
     sub.add_parser("gpu", help="檢查 GPU / PyTorch 是否可用")
@@ -1290,6 +1459,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> None:
     if argv is None:
         argv = sys.argv[1:]
+    # 導向檔案或舊式主控台時編碼可能是 cp950，檔名裡有它沒有的字（’、emoji…）
+    # 就會讓 print 丟例外、整個中斷；改成印不出來的字用 ? 代替。
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     # 隱藏入口：separate_vocals 用它在子程序裡跑 Demucs（不列在 --help）
     if argv and argv[0] == "_demucs":
         _demucs_entry(list(argv[1:]))
@@ -1300,7 +1474,8 @@ def main(argv=None) -> None:
         _gpu_report()
     elif args.command == "vocals":
         separate_vocals(args.input, args.output, model=args.model,
-                        mp3=not args.wav, device=args.device)
+                        mp3=not args.wav, device=args.device,
+                        name=args.name)
     elif args.command == "trim":
         trim_silence(args.input, args.output,
                      silence_thresh=args.silence_thresh,
@@ -1328,10 +1503,12 @@ def main(argv=None) -> None:
         separate_speakers(args.input, args.output,
                           num_speakers=args.speakers, device=args.device,
                           token=args.token, keep_overlap=args.keep_overlap,
-                          min_segment=args.min_segment, bitrate=args.bitrate)
+                          min_segment=args.min_segment, bitrate=args.bitrate,
+                          name=args.name)
     elif args.command == "split":
         split_audio(args.input, args.output, seconds=args.seconds,
-                    parts=args.parts, fmt=args.fmt, bitrate=args.bitrate)
+                    parts=args.parts, fmt=args.fmt, bitrate=args.bitrate,
+                    name=args.name)
     elif args.command == "batch":
         batch_process(args.input_dir, args.output, op=args.op,
                       device=args.device, recursive=args.recursive,

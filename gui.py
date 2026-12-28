@@ -15,6 +15,8 @@ r"""
 底層是呼叫 audio_tool.py，因此所有功能與 CLI 一致。
 """
 
+import array
+import glob
 import json
 import os
 import queue
@@ -23,10 +25,13 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+
+import audio_tool
 
 # 拖放支援（沒裝也能用按鈕加入檔案）
 try:
@@ -64,7 +69,7 @@ I18N = {
     "zh": {
         "app_title": "音訊處理工具",
         "input_files": "輸入檔案",
-        "drop_hint": "拖曳檔案到清單中",
+        "drop_hint": "把檔案或資料夾拖進視窗任何地方",
         "no_dnd_hint": "未安裝 tkinterdnd2，請用按鈕加入",
         "add_files": "＋ 加入檔案",
         "add_folder": "＋ 加入資料夾",
@@ -78,6 +83,13 @@ I18N = {
         "bitrate": "位元率",
         "seg_len": "每段長度（分鐘）",
         "norm_std": "標準",
+        "thresh": "靜音門檻 dBFS",
+        "min_sil": "最短靜音（毫秒）",
+        "open_out": "開啟輸出資料夾",
+        "start_cut": "開啟剪輯器",
+        "skipped": "資料夾裡沒有可處理的音訊 / 影片檔",
+        "elapsed": "{}，耗時 {}",
+        "msg_bad_trim": "靜音門檻與最短靜音請輸入數字（門檻是負數，例如 -40）。",
         "out_location": "輸出位置",
         "choose": "選擇…",
         "progress_title": "處理進度",
@@ -112,7 +124,6 @@ I18N = {
         "msg_no_out": "請設定輸出位置。",
         "msg_bad_seg_t": "參數錯誤",
         "msg_bad_seg": "每段長度請輸入數字（分鐘）。",
-        "msg_done_t": "完成",
         "spk_count": "說話人數（0=自動）",
         "msg_no_token_t": "需要 Hugging Face token",
         "msg_no_token": "分離說話人需要免費的 Hugging Face token：\n\n"
@@ -145,7 +156,8 @@ I18N = {
         "ed_title": "剪輯 — {}",
         "ed_loading": "載入中…",
         "ed_total": "總長 {}",
-        "ed_hint": "在波形上按住拖曳選取片段 → 試聽確認 → 加入移除清單；也可直接輸入時間。",
+        "ed_hint": "拖曳選取片段 → 試聽 → 加入移除清單。滾輪縮放，Shift＋滾輪左右移動；也可直接輸入時間。",
+        "ed_zoom_all": "顯示全部",
         "ed_select": "選取",
         "ed_apply": "套用",
         "ed_play": "▶ 試聽選取",
@@ -176,7 +188,7 @@ I18N = {
     "en": {
         "app_title": "Audio Toolbox",
         "input_files": "Input Files",
-        "drop_hint": "Drag & drop files into the list",
+        "drop_hint": "Drop files or folders anywhere in the window",
         "no_dnd_hint": "tkinterdnd2 not installed — use the buttons",
         "add_files": "＋ Add Files",
         "add_folder": "＋ Add Folder",
@@ -190,6 +202,14 @@ I18N = {
         "bitrate": "Bitrate",
         "seg_len": "Segment length (min)",
         "norm_std": "Standard",
+        "thresh": "Threshold (dBFS)",
+        "min_sil": "Min. silence (ms)",
+        "open_out": "Open Output Folder",
+        "start_cut": "Open Editor",
+        "skipped": "No audio / video files in that folder",
+        "elapsed": "{} in {}",
+        "msg_bad_trim": "Threshold and minimum silence must be numbers "
+                        "(threshold is negative, e.g. -40).",
         "out_location": "Output Location",
         "choose": "Browse…",
         "progress_title": "Progress",
@@ -225,7 +245,6 @@ I18N = {
         "msg_no_out": "Please set the output location.",
         "msg_bad_seg_t": "Invalid Parameter",
         "msg_bad_seg": "Segment length must be a number (minutes).",
-        "msg_done_t": "Done",
         "spk_count": "Speakers (0=auto)",
         "msg_no_token_t": "Hugging Face Token Required",
         "msg_no_token": "Speaker separation needs a free Hugging Face token:\n\n"
@@ -258,8 +277,9 @@ I18N = {
         "ed_title": "Cut — {}",
         "ed_loading": "Loading…",
         "ed_total": "Duration {}",
-        "ed_hint": "Drag on the waveform to select a part → preview → add to "
-                   "removal list; or type times directly.",
+        "ed_hint": "Drag to select → preview → add to removal list. "
+                   "Wheel zooms, Shift+wheel scrolls; or type times directly.",
+        "ed_zoom_all": "Show All",
         "ed_select": "Selection",
         "ed_apply": "Apply",
         "ed_play": "▶ Preview",
@@ -302,16 +322,18 @@ def T(key: str, *args) -> str:
     return s.format(*args) if args else s
 
 
-def load_lang() -> str:
+def load_settings() -> dict:
     try:
-        return json.loads(CONFIG_FILE.read_text("utf-8")).get("lang", "zh")
+        data = json.loads(CONFIG_FILE.read_text("utf-8"))
+        return data if isinstance(data, dict) else {}
     except Exception:
-        return "zh"
+        return {}
 
 
-def save_lang(lang: str) -> None:
+def save_settings(data: dict) -> None:
     try:
-        CONFIG_FILE.write_text(json.dumps({"lang": lang}), "utf-8")
+        CONFIG_FILE.write_text(
+            json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
     except Exception:
         pass
 
@@ -321,6 +343,16 @@ OP_ORDER = ["pipeline", "vocals", "speakers", "trim", "cut", "normalize",
             "convert", "split", "extract", "merge"]
 OP_FILE_OUT = {"merge"}
 OP_GPU = {"pipeline", "vocals", "speakers"}
+
+
+# 有「輸出格式」選項的操作（人聲分離由 Demucs 直接寫檔，只有這兩種）
+OP_FORMATS = {
+    "convert": ["mp3", "wav", "flac", "m4a", "ogg", "opus"],
+    "extract": ["mp3", "wav", "flac", "m4a", "ogg", "opus"],
+    "trim": ["mp3", "wav", "flac", "m4a", "ogg", "opus"],
+    "pipeline": ["mp3", "wav", "flac", "m4a", "ogg", "opus"],
+    "vocals": ["mp3", "wav"],
+}
 
 
 def has_hf_token() -> bool:
@@ -338,9 +370,10 @@ NORM_ARGS = {
     "peak": ["--mode", "peak", "--peak-dbfs", "-1"],
 }
 
-FORMATS  = ["mp3", "wav", "flac", "m4a", "ogg", "opus"]
 BITRATES = ["320k", "256k", "192k", "128k"]
 SUPPORTED_OUT_EXTS = (".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus")
+# 加入資料夾時只挑這些；直接拖進來或用對話框點選的單一檔案不受限制
+MEDIA_EXTS = audio_tool.MEDIA_EXTS
 
 # audio_tool.py 自己回報的進度列，例如 "[progress] 45 segmentation"
 _PROGRESS_RE = re.compile(r"^\[progress\]\s+(\d{1,3})(?:\s+(.*))?$")
@@ -371,23 +404,43 @@ def parse_progress(line: str):
     return None
 
 
-def unique_path(p: Path) -> Path:
-    """檔名已存在就加 _2、_3…，避免蓋掉之前的結果。"""
-    if not p.exists():
-        return p
-    i = 2
-    while True:
+def unique_path(p: Path, taken=None) -> Path:
+    """
+    檔名已存在就加 _2、_3…，避免蓋掉之前的結果。
+
+    taken 是同一批工作已經預定的路徑（還沒產生，光看磁碟不會發現撞名），
+    選定的路徑會加進去。
+    """
+    taken = set() if taken is None else taken
+    q, i = p, 2
+    while q.exists() or str(q).lower() in taken:
         q = p.with_name(f"{p.stem}_{i}{p.suffix}")
-        if not q.exists():
-            return q
         i += 1
+    taken.add(str(q).lower())
+    return q
 
 
-def fmt_time(sec: float) -> str:
+def unique_prefix(out: Path, stem: str, tail: str, taken: set) -> str:
+    """
+    一次產生多個檔案的操作用：找一個不會撞到既有結果的檔名前綴。
+
+    tail 是前綴後面的萬用字元，例如 "_speaker*"。
+    """
+    name, i = stem, 2
+    while name.lower() in taken or any(out.glob(glob.escape(name) + tail)):
+        name = f"{stem}_{i}"
+        i += 1
+    taken.add(name.lower())
+    return name
+
+
+def fmt_time(sec: float, digits: int = 1) -> str:
     """秒數 → '1:23.4' 或 '1:02:03.4'。"""
-    m, s = divmod(max(0.0, sec), 60)
+    # 先四捨五入再拆，否則 59.97 會變成 '0:60.0'
+    m, s = divmod(round(max(0.0, sec), digits), 60)
     h, m = divmod(int(m), 60)
-    return f"{h}:{m:02d}:{s:04.1f}" if h else f"{int(m)}:{s:04.1f}"
+    s = f"{s:0{digits + 3}.{digits}f}"
+    return f"{h}:{m:02d}:{s}" if h else f"{m}:{s}"
 
 
 def parse_time(s: str) -> float:
@@ -404,7 +457,10 @@ def parse_time(s: str) -> float:
 class App:
     def __init__(self, root):
         self.root = root
-        self.lang = load_lang()
+        self.settings = load_settings()
+        self.lang = self.settings.get("lang", "zh")
+        if self.lang not in I18N:
+            self.lang = "zh"
         set_lang(self.lang)
 
         root.geometry("760x720")
@@ -416,10 +472,17 @@ class App:
         self.proc = None
         self.running = False
         self.stop_flag = threading.Event()
+        self.started_at = 0.0
+        self.last_out = None         # 最近一次輸出的資料夾
 
         self._build_style()
         self._build_ui()
+        self._restore_options(self.settings)
         self._on_op_change()
+        if _DND:
+            # 註冊在最外層視窗，拖到任何位置都收得到
+            root.drop_target_register(DND_FILES)
+            root.dnd_bind("<<Drop>>", self._on_drop)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(100, self._drain_queue)
 
@@ -466,7 +529,19 @@ class App:
 
         # 進度條
         s.configure("Accent.Horizontal.TProgressbar", troughcolor=TROUGH,
-                    background=ACCENT, borderwidth=0, thickness=6)
+                    background=ACCENT, borderwidth=0, thickness=8,
+                    bordercolor=TROUGH, lightcolor=ACCENT, darkcolor=ACCENT)
+
+        # 捲軸：clam 預設有立體邊框，壓平成淺灰
+        for orient in ("Vertical", "Horizontal"):
+            s.configure(f"{orient}.TScrollbar", background="#D1D1D6",
+                        troughcolor="#FAFAFC", bordercolor="#FAFAFC",
+                        lightcolor="#D1D1D6", darkcolor="#D1D1D6",
+                        arrowcolor=SUBTEXT, gripcount=0)
+            s.map(f"{orient}.TScrollbar",
+                  background=[("disabled", "#FAFAFC"), ("active", "#B8B8BE")],
+                  lightcolor=[("disabled", "#FAFAFC")],
+                  darkcolor=[("disabled", "#FAFAFC")])
 
         # 下拉選單 / 輸入框
         s.configure("TCombobox", fieldbackground=CARD, background=CARD,
@@ -527,9 +602,8 @@ class App:
         sb.pack(side="left", fill="y")
         self.listbox.config(yscrollcommand=sb.set)
 
-        if _DND:
-            self.listbox.drop_target_register(DND_FILES)
-            self.listbox.dnd_bind("<<Drop>>", self._on_drop)
+        self.listbox.bind("<Delete>", lambda e: self._remove_sel())
+        self.listbox.bind("<Control-a>", self._select_all)
 
         btns = ttk.Frame(files_card, style="Card.TFrame")
         btns.pack(fill="x", pady=(8, 0))
@@ -576,7 +650,8 @@ class App:
         self.fmt_lbl = ttk.Label(grid, text=T("out_format"), style="Sub.TLabel")
         self.fmt_var = tk.StringVar(value="mp3")
         self.fmt_menu = ttk.Combobox(grid, textvariable=self.fmt_var,
-                                     state="readonly", values=FORMATS, width=7)
+                                     state="readonly",
+                                     values=OP_FORMATS["convert"], width=7)
         self.br_lbl = ttk.Label(grid, text=T("bitrate"), style="Sub.TLabel")
         self.br_var = tk.StringVar(value="320k")
         self.br_menu = ttk.Combobox(grid, textvariable=self.br_var,
@@ -587,6 +662,16 @@ class App:
         self.seg_var = tk.StringVar(value="5")
         self.seg_spin = ttk.Spinbox(grid, textvariable=self.seg_var,
                                     from_=1, to=999, width=6)
+
+        # 去靜音專用參數
+        self.th_lbl = ttk.Label(grid, text=T("thresh"), style="Sub.TLabel")
+        self.th_var = tk.StringVar(value="-40")
+        self.th_spin = ttk.Spinbox(grid, textvariable=self.th_var,
+                                   from_=-80, to=-10, width=6)
+        self.ms_lbl = ttk.Label(grid, text=T("min_sil"), style="Sub.TLabel")
+        self.ms_var = tk.StringVar(value="500")
+        self.ms_spin = ttk.Spinbox(grid, textvariable=self.ms_var,
+                                   from_=100, to=10000, increment=100, width=7)
 
         # 分離說話人專用參數
         self.spk_lbl = ttk.Label(grid, text=T("spk_count"), style="Sub.TLabel")
@@ -656,6 +741,10 @@ class App:
         self.log_btn = ttk.Button(run_row, text=T("show_log"),
                                   style="Ghost.TButton", command=self._toggle_log)
         self.log_btn.pack(side="right")
+        self.open_btn = ttk.Button(run_row, text=T("open_out"),
+                                   style="Ghost.TButton",
+                                   command=self._open_output)
+        self.open_btn.pack(side="right", padx=(0, 8))
 
         # --- 日誌（預設收合）---
         self.log_outer = tk.Frame(self.root, bg=CARD,
@@ -682,68 +771,110 @@ class App:
             self.lang_var.set(LANG_NAMES[self.lang])
             return
         self.lang = code
-        set_lang(code)
-        save_lang(code)
 
-        # 保留目前狀態後整個重建介面
+        # 保留目前狀態後整個重建介面（操作與標準的選項文字會跟著語言變，
+        # 所以用代碼保存）
         files = list(self.files)
-        out = self.out_var.get()
-        op_code = self._op()
-        dev = self.dev_var.get()
+        options = self._options()
+        save_settings(options)
+        if self.log_visible:
+            self._toggle_log()
         self._stop_previews()
+        set_lang(code)
         for w in self.root.winfo_children():
             w.destroy()
         self.files = []
         self._build_ui()
         for f in files:
             self._add_path(f)
-        self.out_var.set(out)
-        self.op_var.set(T("op_" + op_code))
-        self.dev_var.set(dev)
+        self._restore_options(options)
         self._on_op_change()
+
+    # ------------------------------------------------------------- 設定記憶
+    def _simple_vars(self) -> dict:
+        """可以原樣存取的選項（操作與標準化標準另外用代碼存）。"""
+        return {"out": self.out_var, "device": self.dev_var,
+                "format": self.fmt_var, "bitrate": self.br_var,
+                "segment": self.seg_var, "speakers": self.spk_var,
+                "threshold": self.th_var, "min_silence": self.ms_var}
+
+    def _options(self) -> dict:
+        data = {k: v.get() for k, v in self._simple_vars().items()}
+        data["lang"] = self.lang
+        data["op"] = self._op()
+        data["norm"] = self._norm_by_label.get(self.norm_var.get(), "g16")
+        return data
+
+    def _restore_options(self, data: dict):
+        for key, var in self._simple_vars().items():
+            if isinstance(data.get(key), str) and data[key]:
+                var.set(data[key])
+        if data.get("op") in OP_ORDER:
+            self.op_var.set(T("op_" + data["op"]))
+        if data.get("norm") in NORM_ORDER:
+            self.norm_var.set(T("norm_" + data["norm"]))
 
     def _op(self) -> str:
         """目前選擇的操作代碼。"""
         return self._op_by_label.get(self.op_var.get(), OP_ORDER[0])
 
     def _toggle_log(self):
+        # 視窗跟著長高 / 縮回，不然日誌會被擠出視窗或把檔案清單壓扁
+        self.root.update_idletasks()
+        w, h = self.root.winfo_width(), self.root.winfo_height()
+        extra = self.log_outer.winfo_reqheight() + 12
+        resize = self.root.state() == "normal"
         if self.log_visible:
             self.log_outer.pack_forget()
             self.log_btn.config(text=T("show_log"))
+            h -= extra
         else:
             self.log_outer.pack(fill="both", padx=16, pady=(0, 12))
             self.log_btn.config(text=T("hide_log"))
+            h = min(h + extra, self.root.winfo_screenheight() - 80)
+        if resize:
+            self.root.geometry(f"{w}x{max(620, h)}")
         self.log_visible = not self.log_visible
 
     def _on_op_change(self):
         """依操作顯示對應的參數欄位。"""
         op = self._op()
         self.dev_menu.config(state="readonly" if op in OP_GPU else "disabled")
+        self.run_btn.config(text=T("start_cut" if op == "cut" else "start"))
 
-        for w in (self.fmt_lbl, self.fmt_menu, self.br_lbl, self.br_menu,
+        fmt = (self.fmt_lbl, self.fmt_menu)
+        trim = [(self.th_lbl, self.th_spin), (self.ms_lbl, self.ms_spin)]
+        fields = {
+            "convert": [fmt, (self.br_lbl, self.br_menu)],
+            "extract": [fmt, (self.br_lbl, self.br_menu)],
+            "vocals": [fmt],
+            "trim": [fmt] + trim,
+            "pipeline": [fmt] + trim,
+            "split": [(self.seg_lbl, self.seg_spin)],
+            "normalize": [(self.norm_lbl, self.norm_menu)],
+            "speakers": [(self.spk_lbl, self.spk_spin)],
+        }
+        for w in (*fmt, self.br_lbl, self.br_menu, *trim[0], *trim[1],
                   self.seg_lbl, self.seg_spin, self.norm_lbl, self.norm_menu,
                   self.spk_lbl, self.spk_spin):
             w.grid_forget()
-        if op == "convert":
-            self.fmt_lbl.grid(row=0, column=2, sticky="w")
-            self.fmt_menu.grid(row=1, column=2, sticky="w", padx=(0, 14))
-            self.br_lbl.grid(row=0, column=3, sticky="w")
-            self.br_menu.grid(row=1, column=3, sticky="w")
-        elif op == "split":
-            self.seg_lbl.grid(row=0, column=2, sticky="w")
-            self.seg_spin.grid(row=1, column=2, sticky="w")
-        elif op == "normalize":
-            self.norm_lbl.grid(row=0, column=2, sticky="w")
-            self.norm_menu.grid(row=1, column=2, sticky="w")
-        elif op == "speakers":
-            self.spk_lbl.grid(row=0, column=2, sticky="w")
-            self.spk_spin.grid(row=1, column=2, sticky="w")
+        for col, (label, field) in enumerate(fields.get(op, []), 2):
+            label.grid(row=0, column=col, sticky="w", padx=(0, 14))
+            field.grid(row=1, column=col, sticky="w", padx=(0, 14))
+
+        if op in OP_FORMATS:
+            self.fmt_menu.config(values=OP_FORMATS[op])
+            if self.fmt_var.get() not in OP_FORMATS[op]:
+                self.fmt_var.set("mp3")
 
     # ------------------------------------------------------------- 檔案操作
     def _on_drop(self, event):
         # tkdnd 用 {} 包住含空白的路徑，splitlist 可正確拆解
         for p in self.root.tk.splitlist(event.data):
-            self._add_path(p)
+            if os.path.isdir(p):
+                self._add_dir(p)
+            else:
+                self._add_path(p)
 
     def _add_path(self, p):
         p = str(Path(p))
@@ -758,9 +889,8 @@ class App:
     def _add_files(self):
         paths = filedialog.askopenfilenames(
             title=T("dlg_pick_files"),
-            filetypes=[(T("dlg_media"), "*.mp3 *.wav *.flac *.m4a *.aac *.ogg "
-                                        "*.opus *.mp4 *.mkv *.mov *.avi *.webm "
-                                        "*.flv *.wmv"),
+            filetypes=[(T("dlg_media"),
+                        " ".join("*" + e for e in sorted(MEDIA_EXTS))),
                        (T("dlg_all"), "*.*")])
         for p in paths:
             self._add_path(p)
@@ -768,9 +898,20 @@ class App:
     def _add_folder(self):
         d = filedialog.askdirectory(title=T("dlg_pick_folder"))
         if d:
-            for p in sorted(Path(d).iterdir()):
-                if p.is_file():
-                    self._add_path(str(p))
+            self._add_dir(d)
+
+    def _add_dir(self, d):
+        """加入資料夾裡（不含子資料夾）的音訊 / 影片檔。"""
+        found = [p for p in sorted(Path(d).iterdir())
+                 if p.is_file() and p.suffix.lower() in MEDIA_EXTS]
+        for p in found:
+            self._add_path(p)
+        if not found:
+            self.status.config(text=T("skipped"))
+
+    def _select_all(self, _event=None):
+        self.listbox.selection_set(0, tk.END)
+        return "break"
 
     def _remove_sel(self):
         for i in reversed(self.listbox.curselection()):
@@ -867,6 +1008,21 @@ class App:
         cmds = []
         base = [sys.executable, str(AUDIO_TOOL)]
         dev = self.dev_var.get()
+        fmt = self.fmt_var.get()
+        taken = set()       # 這一批已預定的輸出名稱
+        trim_args = []
+        if op in ("trim", "pipeline"):
+            try:
+                trim_args = [f"--silence-thresh={int(self.th_var.get())}",
+                             f"--min-silence-len={int(self.ms_var.get())}"]
+                if int(self.th_var.get()) >= 0 or int(self.ms_var.get()) < 10:
+                    raise ValueError
+            except ValueError:
+                messagebox.showwarning(T("msg_bad_seg_t"), T("msg_bad_trim"))
+                return
+
+        def dst(file_name):
+            return str(unique_path(Path(out) / file_name, taken))
 
         if op == "merge":
             cmds.append(base + ["merge"] + self.files + ["-o", out])
@@ -875,18 +1031,17 @@ class App:
             for f in self.files:
                 stem = Path(f).stem
                 if op == "extract":
-                    cmds.append(base + ["extract", f, "-o",
-                                        str(Path(out) / (stem + ".mp3"))])
+                    cmds.append(base + ["extract", f, "-o", dst(f"{stem}.{fmt}"),
+                                        "--bitrate", self.br_var.get()])
                 elif op == "convert":
-                    dst = Path(out) / f"{stem}.{self.fmt_var.get()}"
-                    cmds.append(base + ["convert", f, "-o", str(dst),
+                    cmds.append(base + ["convert", f, "-o", dst(f"{stem}.{fmt}"),
                                         "--bitrate", self.br_var.get()])
                 elif op == "normalize":
                     ext = Path(f).suffix.lower()
                     if ext not in SUPPORTED_OUT_EXTS:
                         ext = ".mp3"
-                    dst = Path(out) / f"{stem}_norm{ext}"
-                    cmds.append(base + ["normalize", f, "-o", str(dst)]
+                    cmds.append(base + ["normalize", f, "-o",
+                                        dst(f"{stem}_norm{ext}")]
                                 + NORM_ARGS[self._norm_by_label.get(
                                     self.norm_var.get(), "g16")])
                 elif op == "split":
@@ -895,33 +1050,75 @@ class App:
                     except ValueError:
                         messagebox.showwarning(T("msg_bad_seg_t"), T("msg_bad_seg"))
                         return
-                    cmds.append(base + ["split", f, "-o", out,
+                    name = unique_prefix(Path(out), stem,
+                                         "_[0-9][0-9][0-9].*", taken)
+                    cmds.append(base + ["split", f, "-o", out, "--name=" + name,
                                         "--seconds", str(secs)])
                 elif op == "vocals":
-                    cmds.append(base + ["vocals", f, "-o", out, "-d", dev])
+                    # 結果放在 <輸出>/htdemucs/<名稱>/ 底下
+                    name = unique_prefix(Path(out) / "htdemucs", stem, "", taken)
+                    cmds.append(base + ["vocals", f, "-o", out, "-d", dev,
+                                        "--name=" + name]
+                                + (["--wav"] if fmt == "wav" else []))
                 elif op == "speakers":
                     try:
                         n_spk = max(0, int(self.spk_var.get()))
                     except ValueError:
                         n_spk = 2
+                    name = unique_prefix(Path(out), stem, "_speaker*", taken)
                     cmds.append(base + ["speakers", f, "-o", out,
+                                        "--name=" + name,
                                         "--speakers", str(n_spk), "-d", dev])
                 elif op == "trim":
                     cmds.append(base + ["trim", f, "-o",
-                                        str(Path(out) / (stem + "_clean.mp3"))])
+                                        dst(f"{stem}_clean.{fmt}")] + trim_args)
                 elif op == "pipeline":
                     cmds.append(base + ["pipeline", f, "-o",
-                                        str(Path(out) / (stem + "_vocal_clean.mp3")),
-                                        "-d", dev])
+                                        dst(f"{stem}_vocal_clean.{fmt}"),
+                                        "-d", dev] + trim_args)
 
-        self._start_cmds(cmds, self.op_var.get())
+        save_settings(self._options())
+        self._start_cmds(cmds, self.op_var.get(),
+                         out_path.parent if op in OP_FILE_OUT else out_path)
 
-    def _start_cmds(self, cmds, title):
+    def _open_output(self):
+        """開啟最近一次輸出的資料夾；還沒跑過就開目前設定的位置。"""
+        target = self.last_out
+        if target is None:
+            target = Path(self.out_var.get().strip() or ".")
+            if target.suffix.lower() == ".mp3" and not target.is_dir():
+                target = target.parent
+        target = Path(target)
+        target.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            os.startfile(target)
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+
+    def _notify_done(self):
+        """視窗不在前景時，閃爍工作列圖示提醒。"""
+        self.root.bell()
+        if os.name != "nt":
+            return
+        try:
+            # 下拉選單展開時 focus_displayof 會丟 KeyError，一併放在 try 裡
+            if self.root.focus_displayof() is not None:
+                return
+            import ctypes
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            ctypes.windll.user32.FlashWindow(hwnd, True)
+        except Exception:
+            pass
+
+    def _start_cmds(self, cmds, title, out_dir=None):
         """啟動一批命令並更新進度 UI（也供剪輯編輯器使用）。"""
         if self.running:
             messagebox.showinfo(T("msg_busy_t"), T("msg_busy"))
             return
         self.running = True
+        self.started_at = time.monotonic()
+        if out_dir is not None:
+            self.last_out = Path(out_dir)
         self.stop_flag.clear()
         self.run_btn.config(state="disabled")
         self.stop_btn.config(state="normal")
@@ -966,14 +1163,20 @@ class App:
             self.stop_flag.set()     # 先設旗標，worker 才不會接著開下一個檔
             self._kill_proc()
         self._stop_previews()
+        save_settings(self._options())
         self.root.destroy()
 
-    def _emit_progress(self, line, i, n):
+    def _emit_progress(self, line, i, n, op=""):
         """進度列 → 進度條更新；回傳是否已處理（不進日誌）。"""
         prog = parse_progress(line)
         if prog is None:
             return False
         pct, text = prog
+        if op == "pipeline":
+            # 兩個階段各自回報 0~100：分離人聲佔前 90%，去靜音佔後 10%，
+            # 進度條才不會跑到底又退回來
+            pct = (90 + pct // 10 if _PROGRESS_RE.match(line)
+                   else pct * 9 // 10)
         # 中途最多顯示 99%：一個項目可能有好幾個階段（例如人聲分離跑到 100%
         # 後還要去靜音），真正的 100% 由 worker 在子程序成功結束時送出。
         self.queue.put(("pct", i, n, min(99, pct)))
@@ -1008,7 +1211,7 @@ class App:
                 # 也是一行一行進來；進度列轉給進度條，其餘寫進日誌。
                 for raw in self.proc.stdout:
                     line = raw.strip()
-                    if line and not self._emit_progress(line, i, n):
+                    if line and not self._emit_progress(line, i, n, cmd[2]):
                         self.queue.put(("log", raw.rstrip("\n") + "\n"))
                 self.proc.wait()
                 if self.proc.returncode == 0:
@@ -1054,6 +1257,8 @@ class App:
                     self.status.config(text=item[1][:90])
                 elif kind == "done":
                     _, ok, n, msg, failed, stopped = item
+                    took = int(time.monotonic() - self.started_at)
+                    msg = T("elapsed", msg, f"{took // 60}:{took % 60:02d}")
                     self._log(f"\n===== {msg} =====\n")
                     self.status.config(text=msg)
                     if stopped:
@@ -1077,8 +1282,8 @@ class App:
                             names += "\n…"
                         messagebox.showwarning(
                             T("msg_failed_t"), T("msg_failed", ok, n, names))
-                    else:
-                        messagebox.showinfo(T("msg_done_t"), msg)
+                    elif not stopped:
+                        self._notify_done()
         except queue.Empty:
             pass
         self.root.after(100, self._drain_queue)
@@ -1091,6 +1296,8 @@ class CutEditor(tk.Toplevel):
     SEL_FILL     = "#D9EAFB"   # 目前選取
     REM_FILL     = "#FDE3E1"   # 已排定移除
     REM_EDGE     = "#FF3B30"
+    PEAKS_PER_SEC = 100
+    MIN_VIEW      = 2.0         # 最多放大到畫面寬 = 2 秒
 
     def __init__(self, app, file_path, out_dir):
         super().__init__(app.root)
@@ -1104,7 +1311,8 @@ class CutEditor(tk.Toplevel):
         self.transient(app.root)
 
         self.duration = 0.0
-        self.peaks = None            # 波形峰值 0~1
+        self.peaks = None            # 每 1/PEAKS_PER_SEC 秒一個峰值，0~1
+        self.view = (0.0, 0.0)       # 目前顯示的時間範圍（秒）
         self.load_error = None
         self.sel = None              # 目前選取 (start_s, end_s)
         self.removed = []            # 排定移除的 [(start_s, end_s)]
@@ -1131,14 +1339,24 @@ class CutEditor(tk.Toplevel):
         wave_outer.pack(fill="x", padx=16, pady=(0, 8))
         self.canvas = tk.Canvas(wave_outer, height=150, bg=CARD, bd=0,
                                 highlightthickness=0, cursor="crosshair")
-        self.canvas.pack(fill="x", padx=8, pady=8)
+        self.canvas.pack(fill="x", padx=8, pady=(8, 2))
+        self.hbar = ttk.Scrollbar(wave_outer, orient="horizontal",
+                                  command=self._on_scrollbar)
+        self.hbar.pack(fill="x", padx=8, pady=(0, 8))
+        self.hbar.set(0, 1)
         self.canvas.bind("<Button-1>", self._on_press)
         self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+        self.canvas.bind("<Shift-MouseWheel>", self._on_shift_wheel)
         self.canvas.bind("<Configure>", lambda e: self._render())
 
-        ttk.Label(self, text=T("ed_hint"), style="Bg.TLabel",
-                  foreground=SUBTEXT, font=FONT_SM).pack(
-            anchor="w", padx=18, pady=(0, 6))
+        hint_row = ttk.Frame(self)
+        hint_row.pack(fill="x", padx=16, pady=(0, 6))
+        ttk.Label(hint_row, text=T("ed_hint"), style="Bg.TLabel",
+                  foreground=SUBTEXT, font=FONT_SM).pack(side="left")
+        ttk.Button(hint_row, text=T("ed_zoom_all"), style="Ghost.TButton",
+                   command=lambda: self._set_view(0, self.duration)).pack(
+            side="right")
 
         # 選取控制列
         selrow_outer = tk.Frame(self, bg=CARD, highlightbackground=BORDER,
@@ -1207,21 +1425,28 @@ class CutEditor(tk.Toplevel):
 
     # ------------------------------------------------------- 波形載入
     def _load_waveform(self):
+        """用 ffmpeg 解成 8kHz 單聲道（畫波形夠用），再算每 10ms 的峰值。"""
         try:
-            from pydub import AudioSegment
-            audio = AudioSegment.from_file(self.path)
-            self.duration = len(audio) / 1000.0
-            mono = audio.set_channels(1)
-            samples = mono.get_array_of_samples()
-            n = len(samples)
-            buckets = 2000
+            rate = 8000
+            r = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", str(self.path), "-vn",
+                 "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"],
+                stdin=subprocess.DEVNULL, capture_output=True,
+                creationflags=_NO_WINDOW)
+            samples = array.array("h")
+            samples.frombytes(r.stdout[:len(r.stdout) // 2 * 2])
+            if not samples:
+                raise RuntimeError(
+                    r.stderr.decode("utf-8", "replace").strip()[-500:]
+                    or "no audio")
+            step = rate // self.PEAKS_PER_SEC
             peaks = []
-            maxamp = float(mono.max_possible_amplitude) or 1.0
-            step = max(1, n // buckets)
-            for i in range(0, n - step + 1, step):
-                chunk = samples[i:i + step:max(1, step // 50)]  # 每桶取樣 ~50 點
-                peaks.append(max(abs(v) for v in chunk) / maxamp)
-            self.peaks = peaks or [0.0]
+            for i in range(0, len(samples), step):
+                chunk = samples[i:i + step]
+                peaks.append(max(max(chunk), -min(chunk)) / 32768)
+            self.duration = len(samples) / rate
+            self.view = (0.0, self.duration)
+            self.peaks = peaks
         except Exception as e:
             self.load_error = str(e)
 
@@ -1240,11 +1465,47 @@ class CutEditor(tk.Toplevel):
     # ------------------------------------------------------- 繪圖
     def _x2t(self, x):
         w = max(1, self.canvas.winfo_width())
-        return min(max(0.0, x / w * self.duration), self.duration)
+        a, b = self.view
+        return min(max(0.0, a + x / w * (b - a)), self.duration)
 
     def _t2x(self, t):
         w = max(1, self.canvas.winfo_width())
-        return t / max(0.001, self.duration) * w
+        a, b = self.view
+        return (t - a) / max(0.001, b - a) * w
+
+    def _set_view(self, a, b):
+        """設定顯示範圍，超出頭尾時整段平移回來。"""
+        if self.peaks is None:
+            return
+        span = min(max(b - a, self.MIN_VIEW), self.duration)
+        a = min(max(0.0, a), self.duration - span)
+        self.view = (a, a + span)
+        self._render()
+
+    def _on_wheel(self, event):
+        # 以游標所在的時間點為中心縮放
+        if self.peaks is None:
+            return
+        a, b = self.view
+        span = (b - a) * (0.8 if event.delta > 0 else 1.25)
+        span = min(max(span, self.MIN_VIEW), self.duration)
+        frac = event.x / max(1, self.canvas.winfo_width())
+        start = a + (b - a) * frac - span * frac
+        self._set_view(start, start + span)
+
+    def _on_shift_wheel(self, event):
+        a, b = self.view
+        d = (b - a) * (-0.15 if event.delta > 0 else 0.15)
+        self._set_view(a + d, b + d)
+
+    def _on_scrollbar(self, action, value, unit=None):
+        a, b = self.view
+        span = b - a
+        if action == "moveto":
+            a = float(value) * self.duration
+        else:
+            a += int(value) * span * (0.9 if unit == "pages" else 0.1)
+        self._set_view(a, a + span)
 
     def _render(self):
         c = self.canvas
@@ -1256,31 +1517,50 @@ class CutEditor(tk.Toplevel):
                           fill=SUBTEXT, font=FONT)
             return
 
+        a, b = self.view
+        total = max(0.001, self.duration)
+        self.hbar.set(a / total, b / total)
+
         # 已排定移除的片段（淡紅）
         for s, e in self.removed:
-            c.create_rectangle(self._t2x(s), 0, self._t2x(e), h,
-                               fill=self.REM_FILL, outline=self.REM_EDGE,
-                               dash=(2, 2))
-        # 目前選取（淡藍）
-        if self.sel:
-            s, e = self.sel
-            c.create_rectangle(self._t2x(s), 0, self._t2x(e), h,
-                               fill=self.SEL_FILL, outline=ACCENT)
+            if e > a and s < b:
+                c.create_rectangle(self._t2x(s), 0, self._t2x(e), h,
+                                   fill=self.REM_FILL, outline=self.REM_EDGE,
+                                   dash=(2, 2))
 
-        # 波形
+        # 波形：整條畫成一個多邊形，比每個像素一條線快很多
         mid = h / 2
         n = len(self.peaks)
+        first = a * self.PEAKS_PER_SEC
+        per_px = (b - a) * self.PEAKS_PER_SEC / w
+        top, bottom = [], []
         for x in range(w):
-            p = self.peaks[min(n - 1, int(x / w * n))]
-            y = max(1.0, p * (h / 2 - 6))
-            c.create_line(x, mid - y, x, mid + y, fill=self.WAVE_COLOR)
+            i = min(n - 1, int(first + x * per_px))
+            j = max(i + 1, int(first + (x + 1) * per_px))
+            y = max(1.0, max(self.peaks[i:j]) * (h / 2 - 6))
+            top += (x, mid - y)
+            bottom += (mid + y, x)      # 反轉後變成由右到左的 (x, y)
+        c.create_polygon(top + bottom[::-1], fill=self.WAVE_COLOR, outline="",
+                         tags="wave")
         c.create_line(0, mid, w, mid, fill=BORDER)
 
         # 時間標記
-        c.create_text(4, h - 8, text="0:00", anchor="w",
+        c.create_text(4, h - 8, text=fmt_time(a), anchor="w",
                       fill=SUBTEXT, font=FONT_SM)
-        c.create_text(w - 4, h - 8, text=fmt_time(self.duration), anchor="e",
+        c.create_text(w - 4, h - 8, text=fmt_time(b), anchor="e",
                       fill=SUBTEXT, font=FONT_SM)
+        self._draw_selection()
+
+    def _draw_selection(self):
+        """只重畫目前選取（淡藍）；拖曳時不必整張波形重來。"""
+        c = self.canvas
+        c.delete("sel")
+        if self.sel and self.peaks is not None:
+            s, e = self.sel
+            c.create_rectangle(self._t2x(s), 0, self._t2x(e),
+                               c.winfo_height(), fill=self.SEL_FILL,
+                               outline=ACCENT, tags="sel")
+            c.tag_lower("sel", "wave")
 
     # ------------------------------------------------------- 滑鼠選取
     def _on_press(self, event):
@@ -1288,7 +1568,7 @@ class CutEditor(tk.Toplevel):
             return
         self._anchor = self._x2t(event.x)
         self.sel = None
-        self._render()
+        self._draw_selection()
 
     def _on_drag(self, event):
         if self.peaks is None or self._anchor is None:
@@ -1297,9 +1577,9 @@ class CutEditor(tk.Toplevel):
         a, b = sorted((self._anchor, t))
         if b - a >= 0.05:
             self.sel = (a, b)
-            self.start_var.set(fmt_time(a))
-            self.end_var.set(fmt_time(b))
-            self._render()
+            self.start_var.set(fmt_time(a, 2))
+            self.end_var.set(fmt_time(b, 2))
+            self._draw_selection()
 
     def _apply_entries(self):
         try:
@@ -1316,7 +1596,12 @@ class CutEditor(tk.Toplevel):
                                    parent=self)
             return
         self.sel = (a, b)
-        self._render()
+        va, vb = self.view
+        if b < va or a > vb:        # 選取不在畫面內：把它移到中間
+            half = (vb - va) / 2
+            self._set_view((a + b) / 2 - half, (a + b) / 2 + half)
+        else:
+            self._draw_selection()
 
     # ------------------------------------------------------- 試聽
     def _preview(self):
@@ -1376,10 +1661,14 @@ class CutEditor(tk.Toplevel):
         if not self.removed:
             messagebox.showinfo(T("ed_no_seg_t"), T("ed_no_seg"), parent=self)
             return
+        if self.app.running:
+            # 先擋下來再關視窗，否則排好的移除清單會跟著視窗一起不見
+            messagebox.showinfo(T("msg_busy_t"), T("msg_busy"), parent=self)
+            return
         ext = self.path.suffix.lower()
         if ext not in SUPPORTED_OUT_EXTS:
             ext = ".mp3"
-        out = self.out_dir / f"{self.path.stem}_cut{ext}"
+        out = unique_path(self.out_dir / f"{self.path.stem}_cut{ext}")
 
         cmd = [sys.executable, str(AUDIO_TOOL), "cut", str(self.path),
                "-o", str(out)]
@@ -1387,7 +1676,7 @@ class CutEditor(tk.Toplevel):
             cmd += ["--remove", f"{a:.3f}-{b:.3f}"]
 
         self._close()
-        self.app._start_cmds([cmd], T("ed_export_title"))
+        self.app._start_cmds([cmd], T("ed_export_title"), self.out_dir)
 
     def _close(self):
         self._stop_preview()
