@@ -6,7 +6,7 @@
 #    1. Check / require Python 3.12 (ROCm official wheels are cp312 only)
 #    2. Create .venv312 virtual environment in this folder
 #    3. Install AMD official ROCm SDK + torch / torchaudio (ROCm 7.2.1)
-#    4. Install demucs + pydub, then force ROCm torch back on top
+#    4. Install demucs, pydub, pyannote.audio and tkinterdnd2, then force ROCm torch back on top
 #    5. Verify the GPU is detected
 #
 #  Run:
@@ -64,12 +64,12 @@ if (-not $?) { Write-Host "ROCm SDK install failed" -ForegroundColor Red; return
 & $Py -m pip install --no-cache-dir @TorchWheels
 if (-not $?) { Write-Host "ROCm torch install failed" -ForegroundColor Red; return }
 
-# --- [4/5] demucs + pydub --------------------------------------------------
-Write-Host "==== [4/5] Installing demucs + pydub ====" -ForegroundColor Cyan
-# demucs pulls its own torch; install it first, then force ROCm torch back on top.
-& $Py -m pip install demucs pydub tqdm
-if (-not $?) { Write-Host "demucs/pydub install failed" -ForegroundColor Red; return }
-Write-Host "Re-pinning ROCm torch over any version demucs pulled in..." -ForegroundColor DarkGray
+# --- [4/5] demucs, pydub, pyannote.audio, tkinterdnd2 ----------------------
+Write-Host "==== [4/5] Installing demucs, pydub, pyannote.audio, tkinterdnd2 ====" -ForegroundColor Cyan
+# demucs and pyannote pull their own torch; install them first, then force ROCm torch back on top.
+& $Py -m pip install demucs pydub tqdm tkinterdnd2 "pyannote.audio>=4.0"
+if (-not $?) { Write-Host "package install failed" -ForegroundColor Red; return }
+Write-Host "Re-pinning ROCm torch over any version they pulled in..." -ForegroundColor DarkGray
 & $Py -m pip install --no-cache-dir --force-reinstall --no-deps @TorchWheels
 if (-not $?) { Write-Host "ROCm torch re-pin failed" -ForegroundColor Red; return }
 
